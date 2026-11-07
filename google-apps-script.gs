@@ -17,7 +17,7 @@ const PROPS = PropertiesService.getScriptProperties();
 const SHEET_HEADERS = {
   Products: ['Product ID', 'Name', 'Category', 'Price (₦)', 'Sale price (₦)', 'On sale', 'Cost price (₦)', 'Stock', 'Available', 'Image URL', 'Updated at'],
   Packages: ['Package ID', 'Name', 'Price (₦)', 'Cost price (₦)', 'Label', 'Image URL', 'Contents', 'Components', 'Pay small small payments', 'Available', 'Updated at'],
-  Orders: ['Order ID', 'Customer name', 'Phone', 'Address', 'Delivery day', 'Urgent', 'Items', 'Subtotal (₦)', 'Cost (₦)', 'Dispatch fee (₦)', 'Total (₦)', 'Payment status', 'Order status', 'Pay small small payments', 'Payments confirmed', 'Balance (₦)', 'Internal note', 'Substitution note', 'Packing checked', 'Picked items', 'Lines', 'Created at', 'Paid at', 'Updated at', 'Account'],
+  Orders: ['Order ID', 'Customer name', 'Phone', 'Address', 'Delivery day', 'Urgent', 'Items', 'Subtotal (₦)', 'Cost (₦)', 'Dispatch fee (₦)', 'Total (₦)', 'Payment status', 'Order status', 'Pay small small payments', 'Payments confirmed', 'Balance (₦)', 'Internal note', 'Substitution note', 'Packing checked', 'Picked items', 'Lines', 'Created at', 'Paid at', 'Updated at', 'Account', 'Urgent fee (₦)'],
   Customers: ['Customer ID', 'Name', 'Phone', 'Address', 'Orders', 'Total ordered (₦)', 'First order at', 'Last order at', 'Delivery day', 'Account created at', 'Last login at', 'Password hash', 'Password salt', 'Sessions', 'Claimed orders'],
   Expenses: ['Expense ID', 'Date', 'Category', 'Description', 'Amount (₦)', 'Deleted', 'Updated at'],
   Staff: ['Staff ID', 'Name', 'Role', 'Phone', 'Active', 'Updated at'],
@@ -41,6 +41,8 @@ function onOpen() {
     .addItem('Sync price list to app', 'syncPriceList')
     .addSeparator()
     .addItem("Reset a customer's password", 'resetCustomerPassword')
+    .addItem('Expire old unpaid orders now', 'expireUnpaidOrdersNow')
+    .addItem('Turn on order emails (sends a test)', 'turnOnOrderEmails')
     .addToUi();
 }
 
@@ -104,7 +106,7 @@ function toNaira(value) {
   return digits ? Number(digits) : 0;
 }
 
-const CATEGORY_RULES = [
+const CATEGORY_RULES_V1 = [
   ['Health', /paracetamol|pain relief|allergy|hay fever|vitamin/],
   ['Personal care', /shampoo|conditioner|shower gel|nivea|mitchum|deodorant|colgate|mou?n?th ?wash|radox|soap|hand ?wash|body butter|body wipes|kotex|oral hygiene/],
   ['Household & cleaning', /bleach|washing up|laundry|stain|starch|easy iron|demostos|domestos/],
@@ -117,9 +119,25 @@ const CATEGORY_RULES = [
   ['Kids', /child|kids|baby|vest/]
 ];
 
-function guessCategory(name) {
+// Improved rules (Nov 2026). V1 above is kept only to recognise categories the
+// first sync guessed, so they can be corrected without touching owner choices.
+const CATEGORY_RULES = [
+  ['Health', /paracetamol|pain relief|allergy|hay fever|vitamin|magnesium|supplement/],
+  ['Personal care', /shampoo|conditioner|shower gel|nivea|mitchum|deodorant|lynx|soft ?(and|&)? ?gentle|colgate|mou?n?th ?wash|radox|soap|hand ?wash|body butter|body wipes|aveeno|kotex|always|carefree|\btena\b|liners|sanitary|oral hygiene/],
+  ['Household & cleaning', /bleach|washing up|laundry|stain|starch|easy iron|demostos|domestos|window|glass cleaner|\bbloo\b|toilet/],
+  ['Fragrances', /candle|diffuser|febreze|neutradol|fragrance|air ?wick|happy place/],
+  ['Snacks & biscuits', /rich tea|custard cream|bourbon|abernethy|abernathy/],
+  ['Tea & coffee', /\btea\b|\bteas\b|teabags|coffee|cap+[au]c+ino|mocha|nescaf[eé]|kenco|costa|tetley|twinings?|twinnings|barr?[ia]s[mt]|maxwell|gold roast|decaf/],
+  ['Snacks & biscuits', /biscuit|digestive|cracker|shortbread|oaties|malted|galaxy|chocolate|cookie|biscoff|chewing gum|kitkat/],
+  ['Bags & accessories', /\bbag\b|tote|bucket|suede|leather|reversible|medium (white|brown)|large white/],
+  ['Home & décor', /vase|ceramic|console|cosy home|flower|cookware|procook|judge/],
+  ['Rice & grains', /rice|basmati|couscous|quinoa|\boats?\b|oatso|porridge|spaghetti|pasta/],
+  ['Kids', /child|kids|baby|vest/]
+];
+
+function guessCategory(name, rules) {
   const text = String(name || '').toLowerCase();
-  const match = CATEGORY_RULES.find(([, pattern]) => pattern.test(text));
+  const match = (rules || CATEGORY_RULES).find(([, pattern]) => pattern.test(text));
   return match ? match[0] : 'Pantry';
 }
 
@@ -158,6 +176,9 @@ function syncPriceList(options) {
       const change = { 'Product ID': id, 'Name': name };
       if (price) change['Price (₦)'] = price;
       if (cost) change['Cost price (₦)'] = cost;
+      // Correct first-sync category guesses, never a category the owner chose.
+      const firstGuess = guessCategory(current.Name, CATEGORY_RULES_V1);
+      if ((!current.Category || current.Category === firstGuess) && guessCategory(name) !== current.Category) change.Category = guessCategory(name);
       if (quantity && !Number(current.Stock)) {
         change.Stock = quantity;
         if (String(current.Available).toLowerCase() === 'false' && (price || Number(current['Price (₦)']))) change.Available = true;
@@ -190,6 +211,7 @@ function doGet(event) {
   const book = spreadsheet();
   const respond = data => parameters.callback ? jsonp(parameters.callback, data) : json(data);
   if (parameters.action === 'catalog') {
+    maybeExpireUnpaid(book);
     const live = item => String(item.Available).toLowerCase() !== 'false';
     const publicRow = item => Object.fromEntries(Object.entries(item).filter(([key]) => !PRIVATE_COLUMNS.includes(key)));
     const packages = readRows(book.getSheetByName('Packages')).filter(live).map(item => ({ ...publicRow(item), Components: item.Components || '[]' }));
@@ -214,23 +236,33 @@ function doGet(event) {
 function doPost(event) {
   const payload = JSON.parse(event.postData && event.postData.contents || '{}');
   const book = spreadsheet();
-  if (payload.action === 'createOrder') return withLock(() => createOrder(book, payload));
+  if (payload.action === 'createOrder') { maybeExpireUnpaid(book); return withLock(() => createOrder(book, payload)); }
   if (payload.action === 'markPaid') return withLock(() => markPaid(book, payload));
   if (ACCOUNT_ACTIONS[payload.action]) return ACCOUNT_ACTIONS[payload.action](book, payload);
   if (!ownerRequest(payload)) return json({ ok: false, error: 'Owner access required.' });
   if (payload.action === 'dump') {
     const rows = name => readRows(book.getSheetByName(name));
-    return json({ ok: true, products: rows('Products'), packages: rows('Packages'), orders: rows('Orders'), customers: rows('Customers').map(publicCustomerRow), staff: rows('Staff'), expenses: rows('Expenses') });
+    return json({ ok: true, products: rows('Products'), packages: rows('Packages'), orders: rows('Orders'), customers: rows('Customers').map(publicCustomerRow), staff: rows('Staff'), expenses: rows('Expenses'), settings: ownerSettings() });
   }
   if (payload.action === 'saveSettings') {
-    PROPS.setProperties({
+    const update = {
       DISPATCH_FEE: String(Math.max(0, Number(payload.deliveryFee) || 0)),
       PAYMENT_INSTRUCTIONS: String(payload.paymentInstructions || '').replace(/[<>"`]/g, '').slice(0, 1000),
       WHATSAPP: String(payload.whatsApp || '').replace(/\D/g, '')
-    });
-    return json({ ok: true });
+    };
+    if (payload.urgentFee !== undefined) update.URGENT_FEE = String(Math.max(0, Number(payload.urgentFee) || 0));
+    if (payload.unpaidExpiryDays !== undefined) update.UNPAID_EXPIRY_DAYS = String(Math.max(0, Math.min(60, Math.floor(Number(payload.unpaidExpiryDays) || 0))));
+    if (payload.alertEmail !== undefined) {
+      const email = String(payload.alertEmail || '').trim();
+      if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json({ ok: false, error: 'Enter a valid alert email.' });
+      update.ALERT_EMAIL = email;
+    }
+    PROPS.setProperties(update);
+    return json({ ok: true, settings: ownerSettings() });
   }
   if (payload.action === 'uploadImage') return json({ ok: false, error: 'Photos now upload to Cloudinary. Refresh the app.' });
+  if (payload.action === 'cancelOrder') return withLock(() => json(closeOrder(book, clean(payload.orderId), 'Cancelled', clean(payload.reason) || 'Cancelled by owner')));
+  if (payload.action === 'signUpload') return json(signCloudinaryUpload(payload));
   if (payload.action !== 'upsert') return json({ ok: false, error: 'Unknown action.' });
   const sheet = ensureSheet(book, payload.sheet);
   if (!sheet || !payload.record) return json({ ok: false, error: 'Invalid sheet or record.' });
@@ -256,14 +288,17 @@ function createOrder(book, payload) {
   if (account) r.Phone = account.Phone;
   const priced = priceLines(book, lines);
   if (priced.error) return json({ ok: false, error: priced.error });
-  const fee = publicSettings().deliveryFee;
+  const settings = publicSettings();
+  const urgent = String(r.Urgent) === 'true';
+  const urgentFee = urgent ? settings.urgentFee : 0;
+  const fee = settings.deliveryFee + urgentFee;
   const total = priced.subtotal + fee;
   const now = new Date().toISOString();
   const order = {
     'Order ID': id, 'Customer name': clean(r['Customer name']), 'Phone': clean(r.Phone), 'Address': clean(r.Address),
     'Items': priced.lines.map(line => `${line.qty} × ${line.name}`).join(', '),
     'Delivery day': ['Monday', 'Wednesday', 'Friday'].includes(r['Delivery day']) ? r['Delivery day'] : 'Wednesday',
-    'Urgent': String(r.Urgent) === 'true', 'Subtotal (₦)': priced.subtotal, 'Cost (₦)': priced.cost, 'Dispatch fee (₦)': fee,
+    'Urgent': urgent, 'Urgent fee (₦)': urgentFee, 'Subtotal (₦)': priced.subtotal, 'Cost (₦)': priced.cost, 'Dispatch fee (₦)': fee,
     'Total (₦)': total, 'Balance (₦)': total, 'Payment status': 'Awaiting payment', 'Order status': 'Awaiting payment',
     'Pay small small payments': Math.min(4, Math.max(0, Number(r['Pay small small payments']) || 0)), 'Payments confirmed': 0,
     'Internal note': '', 'Substitution note': '', 'Packing checked': false, 'Picked items': '[]',
@@ -273,6 +308,12 @@ function createOrder(book, payload) {
   writeRecord(orders, order);
   decrementStock(ensureSheet(book, 'Products'), priced.need);
   recordCustomer(ensureSheet(book, 'Customers'), order);
+  sendOwnerAlert(`New order ${id} · ${naira(total)}`, [
+    `${order['Customer name']} (${order.Phone}) placed an order${urgent ? ' — URGENT delivery requested' : ''}.`,
+    `Items: ${order.Items}`, `Total: ${naira(total)}${fee ? ` (includes ${naira(fee)} delivery)` : ''}`,
+    `Delivery: ${order['Delivery day']} to ${order.Address || 'no address given'}`,
+    'Open the owner app to confirm payment when it arrives.'
+  ]);
   return json({ ok: true, orderId: id, total, dispatchFee: fee });
 }
 
@@ -343,8 +384,13 @@ function markPaid(book, payload) {
   if (!row || !phone) return json({ ok: false, error: 'Order not found.' });
   const order = readRow(sheet, row);
   if (normalisePhone(order.Phone) !== phone) return json({ ok: false, error: 'Order not found.' });
+  if (CLOSED_STATUSES.includes(order['Order status'])) return json({ ok: false, error: `This order ${order['Order status'] === 'Expired' ? 'has expired because it was not paid in time' : 'was cancelled'}. Please place a new order or contact us.` });
   if (order['Order status'] !== 'Awaiting payment') return json({ ok: false, error: 'This order is already confirmed.' });
   writeRecord(sheet, { 'Order ID': order['Order ID'], 'Payment status': 'Customer marked paid', 'Updated at': new Date().toISOString() });
+  sendOwnerAlert(`Payment to check: ${order['Order ID']} · ${naira(order['Total (₦)'])}`, [
+    `${order['Customer name']} (${order.Phone}) says they have paid ${naira(order['Balance (₦)'] || order['Total (₦)'])} for order ${order['Order ID']}.`,
+    'Check your bank, then confirm the payment in the owner app.'
+  ]);
   return json({ ok: true });
 }
 
@@ -364,6 +410,119 @@ function applyStockDelta(sheet, record) {
   if (!row || record.__stockBase === undefined || record.__stockBase === null || record.__stockBase === '') return record;
   const current = Number(readRow(sheet, row).Stock || 0);
   return { ...record, Stock: Math.max(0, current + Number(record.Stock || 0) - Number(record.__stockBase || 0)) };
+}
+
+/* ---------- Cancelling and expiring orders (stock goes back) ---------- */
+const CLOSED_STATUSES = ['Cancelled', 'Expired'];
+
+function naira(value) { return '₦' + Number(value || 0).toLocaleString('en-NG'); }
+
+function restockOrder(book, order) {
+  let lines = [];
+  try { lines = JSON.parse(order.Lines || '[]'); } catch (e) {}
+  const packages = readRows(book.getSheetByName('Packages'));
+  const add = {};
+  lines.forEach(line => {
+    const qty = Number(line.qty || 0);
+    if (line.kind === 'product') { add[line.id] = (add[line.id] || 0) + qty; return; }
+    if (Number(line.plan)) return; // pay-small-small packages never took stock
+    const pack = packages.find(row => String(row['Package ID']) === String(line.id));
+    let components = [];
+    try { components = JSON.parse(pack && pack.Components || '[]'); } catch (e) {}
+    components.forEach(c => { add[c.productId] = (add[c.productId] || 0) + qty * Number(c.quantity || 0); });
+  });
+  const products = ensureSheet(book, 'Products');
+  const col = headerRow(products).indexOf('Stock') + 1;
+  Object.entries(add).forEach(([pid, qty]) => {
+    const row = findRow(products, pid);
+    if (row && qty) { const cell = products.getRange(row, col); cell.setValue(Number(cell.getValue() || 0) + qty); }
+  });
+  return add;
+}
+
+function closeOrder(book, id, status, reason) {
+  const sheet = ensureSheet(book, 'Orders');
+  const row = findRow(sheet, id);
+  if (!row) return { ok: false, error: 'Order not found.' };
+  const order = readRow(sheet, row);
+  if (CLOSED_STATUSES.includes(order['Order status'])) return { ok: false, error: `This order is already ${String(order['Order status']).toLowerCase()}.` };
+  if (order['Order status'] === 'Completed') return { ok: false, error: 'Completed orders cannot be cancelled.' };
+  const returned = restockOrder(book, order);
+  writeRecord(sheet, {
+    'Order ID': id, 'Order status': status,
+    'Payment status': order['Payment status'] === 'Confirmed' ? 'Confirmed — refund due' : 'Not paid',
+    'Internal note': [order['Internal note'], reason].filter(Boolean).join(' · '),
+    'Updated at': new Date().toISOString()
+  });
+  return { ok: true, status, returned };
+}
+
+function expiryDays() {
+  const saved = PROPS.getProperty('UNPAID_EXPIRY_DAYS');
+  return saved === null ? 3 : Number(saved);
+}
+
+function expireUnpaidOrders(book) {
+  const days = expiryDays();
+  if (!days) return 0;
+  const cutoff = Date.now() - days * 864e5;
+  const stale = readRows(book.getSheetByName('Orders')).filter(o =>
+    o['Order status'] === 'Awaiting payment' && o['Payment status'] !== 'Customer marked paid' &&
+    !Number(o['Payments confirmed'] || 0) && o['Created at'] && new Date(o['Created at']).getTime() < cutoff);
+  stale.forEach(o => closeOrder(book, String(o['Order ID']), 'Expired', `Expired: unpaid after ${days} day${days === 1 ? '' : 's'}`));
+  return stale.length;
+}
+
+// Runs at most once an hour, piggy-backing on normal shop traffic (no trigger needed).
+function maybeExpireUnpaid(book) {
+  try {
+    const cache = CacheService.getScriptCache();
+    if (cache.get('expiry-run')) return;
+    cache.put('expiry-run', '1', 3600);
+    withLock(() => expireUnpaidOrders(book));
+  } catch (e) { console.error(e); }
+}
+
+function expireUnpaidOrdersNow() {
+  const count = withLock(() => expireUnpaidOrders(spreadsheet()));
+  return notify(count ? `${count} unpaid order${count === 1 ? '' : 's'} expired and the stock was returned.` : `No unpaid orders are older than ${expiryDays()} days.`);
+}
+
+/* ---------- Owner email alerts ---------- */
+function alertAddress() {
+  let email = PROPS.getProperty('ALERT_EMAIL');
+  if (email === null) {
+    try { email = Session.getEffectiveUser().getEmail(); } catch (e) { email = ''; }
+    if (email) PROPS.setProperty('ALERT_EMAIL', email);
+  }
+  return email || '';
+}
+
+function sendOwnerAlert(subject, lines) {
+  try {
+    const to = alertAddress();
+    if (!to) return;
+    MailApp.sendEmail({ to, subject: `Treasures · ${subject}`, body: lines.join('\n\n') + '\n\n— Treasures by Mudaso' });
+  } catch (e) { console.error('Alert email failed: ' + e); }
+}
+
+// Sheet menu: approves email sending and sends a test.
+function turnOnOrderEmails() {
+  const to = alertAddress();
+  if (!to) return notify('Could not find your email address. Set "Order alert email" in the owner app (More › Dispatch & payment).');
+  MailApp.sendEmail({ to, subject: 'Treasures · Order emails are on', body: 'You will get an email for every new order and every "I have paid" message.\n\n— Treasures by Mudaso' });
+  return notify(`Order emails are on. A test email was sent to ${to}.`);
+}
+
+/* ---------- Signed Cloudinary uploads (only the owner can upload photos) ---------- */
+function signCloudinaryUpload(payload) {
+  const apiKey = PROPS.getProperty('CLOUDINARY_API_KEY');
+  const secret = PROPS.getProperty('CLOUDINARY_API_SECRET');
+  if (!apiKey || !secret) return { ok: false, unsigned: true };
+  const params = { folder: String(payload.folder || 'treasures').replace(/[^\w\/-]/g, ''), timestamp: Math.floor(Date.now() / 1000), upload_preset: String(payload.uploadPreset || '').replace(/[^\w-]/g, '') };
+  const toSign = Object.keys(params).sort().map(key => `${key}=${params[key]}`).join('&');
+  const signature = hex(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_1, toSign + secret, Utilities.Charset.UTF_8));
+  return { ok: true, apiKey, signature, ...params };
 }
 
 /* ---------- Customer accounts (phone + password) ----------
@@ -606,7 +765,11 @@ function spreadsheet() {
 }
 
 function publicSettings() {
-  return { deliveryFee: Number(PROPS.getProperty('DISPATCH_FEE') || 0), paymentInstructions: PROPS.getProperty('PAYMENT_INSTRUCTIONS') || '', whatsApp: PROPS.getProperty('WHATSAPP') || '' };
+  return { deliveryFee: Number(PROPS.getProperty('DISPATCH_FEE') || 0), urgentFee: Number(PROPS.getProperty('URGENT_FEE') || 0), paymentInstructions: PROPS.getProperty('PAYMENT_INSTRUCTIONS') || '', whatsApp: PROPS.getProperty('WHATSAPP') || '' };
+}
+
+function ownerSettings() {
+  return { ...publicSettings(), unpaidExpiryDays: expiryDays(), alertEmail: PROPS.getProperty('ALERT_EMAIL') || '', photoSigning: Boolean(PROPS.getProperty('CLOUDINARY_API_KEY') && PROPS.getProperty('CLOUDINARY_API_SECRET')) };
 }
 
 function ownerKey() {
@@ -621,11 +784,16 @@ function ownerRequest(values) {
 }
 
 function clean(value) {
-  return String(value ?? '').replace(/[<>"`]/g, '').replace(/'/g, '’').replace(/&/g, 'and').trim().slice(0, 500);
+  // Removes characters that could form HTML tags; '&' is kept so names like "M&S" read correctly.
+  return String(value ?? '').replace(/[<>"`]/g, '').replace(/'/g, '’').trim().slice(0, 500);
 }
 
 function normalisePhone(value) {
-  return String(value || '').replace(/\D/g, '').replace(/^234/, '0').replace(/^([1-9])/, '0$1');
+  // Nigeria +234 and UK +44 numbers are stored in local form (0…) so every format matches.
+  const digits = String(value || '').replace(/\D/g, '').replace(/^00/, '');
+  if (/^234\d{10}$/.test(digits)) return '0' + digits.slice(3);
+  if (/^44\d{10}$/.test(digits)) return '0' + digits.slice(2);
+  return digits.replace(/^([1-9])/, '0$1');
 }
 
 function withLock(fn) {

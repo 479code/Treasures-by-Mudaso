@@ -269,3 +269,12 @@ h2 { font-size: 27px; margin-bottom: 14px; }
 #account-login-form .support-link { margin-top:4px; text-align:center; }
 .account-screen textarea, .checkout-screen textarea { font: inherit; }
 .account-screen input[readonly], .checkout-screen input[readonly] { color: var(--muted); background: var(--cream); }
+/* Closed orders + cancel */
+.status.closed, b.closed { color:#5f5e5a !important; background:#ecebe6 !important; }
+.cancel-order { margin-top:18px; }
+.closed-orders { margin:18px 0; border:1px solid var(--line); border-radius:16px; background:var(--paper); }
+.closed-orders summary { cursor:pointer; padding:14px 16px; color:var(--muted); font-weight:700; }
+.closed-order { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 16px; border-top:1px solid var(--line); }
+.closed-order div { display:grid; gap:2px; min-width:0; }
+.closed-order span { overflow:hidden; color:var(--muted); font-size:12px; text-overflow:ellipsis; white-space:nowrap; }
+.closed-order em { flex:none; padding:3px 9px; border-radius:999px; font-size:11px; font-style:normal; font-weight:700; }

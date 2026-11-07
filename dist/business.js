@@ -847,3 +847,142 @@ render = function (page) {
 // Switch now: app.js drew the first screen before this file loaded.
 useOrderContext(location.hash === '#owner' ? 'owner' : 'customer');
 if (orderContext === 'customer' && ['orders', 'confirmation', 'account'].includes(renderedAppPage)) render(renderedAppPage);
+
+/* ---------- Cancelled & expired orders ----------
+ * Closed orders (cancelled by the owner, or expired unpaid) are kept out of the
+ * owner's working lists and reports, and shown in their own section instead.
+ */
+const CLOSED_STATUSES = ['Cancelled', 'Expired'];
+const closedOrdersStorageKey = 'treasures-closed-orders';
+let closedOrders = readJson(closedOrdersStorageKey, []);
+const isClosed = order => CLOSED_STATUSES.includes(order?.status);
+
+const setOwnerOrdersAll = setOwnerOrders;
+setOwnerOrders = function (list) {
+  closedOrders = list.filter(isClosed);
+  try { localStorage.setItem(closedOrdersStorageKey, JSON.stringify(closedOrders)); } catch (e) {}
+  setOwnerOrdersAll(list.filter(o => !isClosed(o)));
+};
+
+function ownerPost(body) {
+  return fetch(sheetsEndpoint, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ ...body, key: sheetOwnerKey }) }).then(r => r.json());
+}
+
+const ownerOrderDetailWithCancel = ownerOrderDetailV5;
+ownerOrderDetailV5 = function () {
+  const view = ownerOrderDetailWithCancel();
+  const o = orders.find(item => item.id === selectedOwnerOrderId) || orders[0];
+  if (!o || o.status === 'Completed') return view;
+  const label = o.status === 'Awaiting payment' ? 'Cancel order & return stock' : 'Cancel order (payment already confirmed)';
+  return view.replace(/<\/section>(<nav class="owner-nav")/, `<button class="owner-lock bi-reset cancel-order" data-cancel-order="${esc(o.id)}">${label}</button></section>$1`);
+};
+
+const ownerOrdersWithClosed = ownerOrdersV3;
+ownerOrdersV3 = function () {
+  const view = ownerOrdersWithClosed();
+  if (!closedOrders.length) return view;
+  const rows = closedOrders.slice().sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 30).map(o =>
+    `<div class="closed-order"><div><b>${esc(o.id)}</b><span>${esc(o.name)} · ${esc(o.items)}</span></div><em class="status closed">${esc(o.status)}</em></div>`).join('');
+  return view.replace(/<\/section>(<nav class="owner-nav")/, `<details class="closed-orders"><summary>Cancelled & expired · ${closedOrders.length}</summary>${rows}</details></section>$1`);
+};
+
+document.addEventListener('click', async event => {
+  const button = event.target.closest('[data-cancel-order]');
+  if (!button) return;
+  event.preventDefault(); event.stopImmediatePropagation();
+  const order = orders.find(o => o.id === button.dataset.cancelOrder);
+  if (!order) return;
+  if (!sheetsEndpoint || !sheetOwnerKey) { showToast('Connect your Sheet first (More › Google Sheets).'); return; }
+  const paid = order.status !== 'Awaiting payment';
+  if (!window.confirm(`Cancel order ${order.id} for ${order.name}?\n\nIts items go back into stock.${paid ? '\n\nPayment was already confirmed — remember to refund the customer.' : ''}`)) return;
+  button.disabled = true;
+  try {
+    const res = await ownerPost({ action: 'cancelOrder', orderId: order.id, reason: 'Cancelled by owner' });
+    if (!res.ok) { showToast(res.error || 'Could not cancel the order.'); button.disabled = false; return; }
+    closedOrders.unshift({ ...order, status: 'Cancelled' });
+    try { localStorage.setItem(closedOrdersStorageKey, JSON.stringify(closedOrders)); } catch (e) {}
+    orders = orders.filter(o => o.id !== order.id); saveOrders();
+    Object.entries(res.returned || {}).forEach(([pid, qty]) => { const p = products.find(item => item.id === pid); if (p) { p.stock = Number(p.stock || 0) + Number(qty); stockBases[pid] = p.stock; } });
+    saveProducts(); saveStockBases();
+    showToast(`Order ${order.id} cancelled. Stock returned.`);
+    render('owner-orders');
+  } catch (e) { showToast('No connection. The order was not cancelled.'); button.disabled = false; }
+}, true);
+
+// Customer side: clear wording for closed orders.
+const statusNoteBase = statusNote;
+statusNote = function (status) {
+  if (status === 'Expired') return ['Order expired', 'Payment was not received in time, so this order was released. You are welcome to place it again.'];
+  if (status === 'Cancelled') return ['Order cancelled', 'This order was cancelled. Contact us on WhatsApp if you have questions.'];
+  return statusNoteBase(status);
+};
+const statusStepBase = statusStep;
+statusStep = function (status) { return CLOSED_STATUSES.includes(status) ? 0 : statusStepBase(status); };
+
+const customerOrdersWithClosedBadge = customerOrders;
+customerOrders = function () {
+  const view = customerOrdersWithClosedBadge();
+  const order = orders.find(item => item.id === selectedOrderId) || orders[0];
+  return isClosed(order) ? view.replace('<b>In progress</b>', `<b class="closed">${esc(order.status)}</b>`) : view;
+};
+
+const mapAccountOrderBase = mapAccountOrder;
+mapAccountOrder = function (o) { const mapped = mapAccountOrderBase(o); return CLOSED_STATUSES.includes(o.status) ? { ...mapped, type: 'closed' } : mapped; };
+
+/* ---------- Settings: urgent fee, unpaid expiry, alert email ---------- */
+const businessSettingsWithExtras = businessSettingsV2;
+businessSettingsV2 = function () {
+  const r = businessRules;
+  const extras = `<label>Urgent delivery fee (₦)<input name="urgentFee" type="number" min="0" value="${Number(r.urgentFee) || ''}" placeholder="0 = free"/><small class="delivery-help">Added to the order when a customer ticks “Urgent delivery”.</small></label>
+<label>Cancel unpaid orders after (days)<input name="unpaidExpiryDays" type="number" min="0" max="60" value="${r.unpaidExpiryDays ?? 3}"/><small class="delivery-help">Unpaid orders release their stock after this many days. Orders the customer marked as paid are never cancelled automatically. 0 = never.</small></label>
+<label>Order alert email<input name="alertEmail" type="email" value="${esc(r.alertEmail || '')}" placeholder="Where new-order emails go"/><small class="delivery-help">You get an email for every new order and every “I’ve paid”.</small></label>`;
+  return businessSettingsWithExtras().replace('<label>Payment instructions', `${extras}<label>Payment instructions`);
+};
+
+const onOwnerDataWithSettings = onOwnerData;
+onOwnerData = function (data) {
+  onOwnerDataWithSettings(data);
+  if (data && data.settings) { businessRules = { ...businessRules, ...data.settings }; saveRules(); }
+};
+
+/* ---------- Checkout: urgent fee shown and added live ---------- */
+function urgentFeeAmount() { return Number(businessRules.urgentFee || 0); }
+const checkoutWithUrgentFee = checkout;
+checkout = function () {
+  const fee = urgentFeeAmount();
+  if (!fee) return checkoutWithUrgentFee();
+  return checkoutWithUrgentFee().replace('<span>Urgent delivery request</span>', `<span>Urgent delivery request (+${money(fee)})</span>`);
+};
+document.addEventListener('change', event => {
+  if (!event.target.matches('#checkout-form input[name="urgent"]')) return;
+  const total = cartTotal() + Number(businessRules.deliveryFee || 0) + (event.target.checked ? urgentFeeAmount() : 0);
+  const form = event.target.form;
+  const summary = form.querySelector('.checkout-summary b');
+  const button = form.querySelector('[type="submit"]');
+  if (summary) summary.textContent = money(total);
+  if (button) button.textContent = `Place order · ${money(total)}`;
+});
+
+/* ---------- Signed photo uploads ----------
+ * When CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET are set in the Apps Script
+ * properties, the Sheet signs each owner upload, so the preset can be switched
+ * to "Signed" and nobody else can upload to the account.
+ */
+const uploadToCloudinaryUnsigned = uploadToCloudinary;
+uploadToCloudinary = async function (file, subfolder) {
+  if (!sheetsEndpoint || !sheetOwnerKey) return uploadToCloudinaryUnsigned(file, subfolder);
+  const folder = `${cloudinaryConfig.folder || 'treasures'}/${subfolder}`;
+  let signed = null;
+  try { signed = await ownerPost({ action: 'signUpload', folder, uploadPreset: cloudinaryConfig.uploadPreset }); } catch (e) {}
+  if (!signed || !signed.ok) return uploadToCloudinaryUnsigned(file, subfolder);
+  if (!String(file.type || '').startsWith('image/')) throw new Error('Please choose an image file.');
+  const body = new FormData();
+  body.append('file', await photoBlob(file), (file.name || 'photo').replace(/\.[^.]+$/, '') + '.jpg');
+  ['folder', 'timestamp', 'upload_preset', 'signature'].forEach(key => body.append(key, signed[key]));
+  body.append('api_key', signed.apiKey);
+  const response = await fetch(`https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudinaryConfig.cloudName)}/image/upload`, { method: 'POST', body });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.secure_url) throw new Error(data?.error?.message || `upload failed (${response.status})`);
+  return deliveryUrl(data.secure_url);
+};
+uploadProductImage = file => uploadToCloudinary(file, 'products');
