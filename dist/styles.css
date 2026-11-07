@@ -239,3 +239,33 @@ h2 { font-size: 27px; margin-bottom: 14px; }
 .conn-field code { display:block; padding:10px 12px; overflow:hidden; border-radius:12px; background:var(--cream); font-size:12px; text-overflow:ellipsis; white-space:nowrap; }
 /* Longer hero headline */
 .hero h1.hero-long { max-width: min(60%, 260px); font-size: clamp(25px, 6.8vw, 40px); line-height: 1.04; letter-spacing: -.025em; }
+/* Customer accounts */
+.account-button.signed-in { color:#fff; border-color:var(--gold); background:var(--gold); }
+.account-tabs { display:grid; grid-template-columns:1fr 1fr; gap:6px; margin:18px 0 14px; padding:5px; border-radius:999px; background:var(--cream); }
+.account-tabs button { padding:10px 12px; border:0; border-radius:999px; background:transparent; color:var(--muted); font-weight:700; }
+.account-tabs button.active { color:#fff; background:var(--green); }
+.account-guest { margin:16px 0 0; color:var(--muted); font-size:13px; text-align:center; }
+.account-guest .link { padding:0; }
+.account-orders { display:grid; gap:10px; }
+.account-order { display:flex; justify-content:space-between; gap:12px; width:100%; padding:14px; border:1px solid var(--line); border-radius:16px; background:var(--paper); color:var(--ink); text-align:left; }
+.account-order > div:first-child { display:grid; gap:3px; min-width:0; }
+.account-order span { overflow:hidden; color:var(--muted); font-size:12px; text-overflow:ellipsis; white-space:nowrap; }
+.account-order small { color:var(--muted); font-size:11px; }
+.account-order > div:last-child { display:grid; justify-items:end; align-content:space-between; gap:6px; flex:none; }
+.account-order em { font-style:normal; }
+.account-claim { display:grid; gap:6px; margin:12px 0 4px; }
+.account-claim small { color:var(--muted); font-size:12px; }
+.account-claim div { display:flex; gap:8px; }
+.account-claim input { flex:1; min-width:0; padding:10px 12px; border:1px solid var(--line); border-radius:12px; background:var(--paper); color:var(--ink); }
+.account-claim .button { flex:none; padding:10px 14px; font-size:13px; }
+.account-password { margin:14px 0; }
+.account-password summary { cursor:pointer; padding:12px 0; color:var(--ink); font-weight:700; }
+.account-nudge { display:flex; flex-wrap:wrap; align-items:center; gap:4px 6px; margin:0 0 14px; padding:12px 14px; border-radius:14px; background:var(--cream); color:var(--muted); font-size:13px; }
+.account-nudge .link { padding:0; }
+.account-nudge.signed { color:#3f6a2c; background:#eef4e8; }
+.account-nudge.confirm { display:grid; gap:6px; margin:14px 0; text-align:left; }
+.account-nudge.confirm b { color:var(--ink); font-size:15px; }
+.account-nudge.confirm .button { margin-top:6px; }
+#account-login-form .support-link { margin-top:4px; text-align:center; }
+.account-screen textarea, .checkout-screen textarea { font: inherit; }
+.account-screen input[readonly], .checkout-screen input[readonly] { color: var(--muted); background: var(--cream); }

@@ -17,8 +17,8 @@ const PROPS = PropertiesService.getScriptProperties();
 const SHEET_HEADERS = {
   Products: ['Product ID', 'Name', 'Category', 'Price (₦)', 'Sale price (₦)', 'On sale', 'Cost price (₦)', 'Stock', 'Available', 'Image URL', 'Updated at'],
   Packages: ['Package ID', 'Name', 'Price (₦)', 'Cost price (₦)', 'Label', 'Image URL', 'Contents', 'Components', 'Pay small small payments', 'Available', 'Updated at'],
-  Orders: ['Order ID', 'Customer name', 'Phone', 'Address', 'Delivery day', 'Urgent', 'Items', 'Subtotal (₦)', 'Cost (₦)', 'Dispatch fee (₦)', 'Total (₦)', 'Payment status', 'Order status', 'Pay small small payments', 'Payments confirmed', 'Balance (₦)', 'Internal note', 'Substitution note', 'Packing checked', 'Picked items', 'Lines', 'Created at', 'Paid at', 'Updated at'],
-  Customers: ['Customer ID', 'Name', 'Phone', 'Address', 'Orders', 'Total ordered (₦)', 'First order at', 'Last order at'],
+  Orders: ['Order ID', 'Customer name', 'Phone', 'Address', 'Delivery day', 'Urgent', 'Items', 'Subtotal (₦)', 'Cost (₦)', 'Dispatch fee (₦)', 'Total (₦)', 'Payment status', 'Order status', 'Pay small small payments', 'Payments confirmed', 'Balance (₦)', 'Internal note', 'Substitution note', 'Packing checked', 'Picked items', 'Lines', 'Created at', 'Paid at', 'Updated at', 'Account'],
+  Customers: ['Customer ID', 'Name', 'Phone', 'Address', 'Orders', 'Total ordered (₦)', 'First order at', 'Last order at', 'Delivery day', 'Account created at', 'Last login at', 'Password hash', 'Password salt', 'Sessions', 'Claimed orders'],
   Expenses: ['Expense ID', 'Date', 'Category', 'Description', 'Amount (₦)', 'Deleted', 'Updated at'],
   Staff: ['Staff ID', 'Name', 'Role', 'Phone', 'Active', 'Updated at'],
   Images: ['Image ID', 'Image URL', 'File ID', 'Name', 'Uploaded at', 'Upload status']
@@ -39,6 +39,8 @@ function onOpen() {
     .addItem('Create a new owner key', 'rotateOwnerKey')
     .addSeparator()
     .addItem('Sync price list to app', 'syncPriceList')
+    .addSeparator()
+    .addItem("Reset a customer's password", 'resetCustomerPassword')
     .addToUi();
 }
 
@@ -214,10 +216,11 @@ function doPost(event) {
   const book = spreadsheet();
   if (payload.action === 'createOrder') return withLock(() => createOrder(book, payload));
   if (payload.action === 'markPaid') return withLock(() => markPaid(book, payload));
+  if (ACCOUNT_ACTIONS[payload.action]) return ACCOUNT_ACTIONS[payload.action](book, payload);
   if (!ownerRequest(payload)) return json({ ok: false, error: 'Owner access required.' });
   if (payload.action === 'dump') {
     const rows = name => readRows(book.getSheetByName(name));
-    return json({ ok: true, products: rows('Products'), packages: rows('Packages'), orders: rows('Orders'), customers: rows('Customers'), staff: rows('Staff'), expenses: rows('Expenses') });
+    return json({ ok: true, products: rows('Products'), packages: rows('Packages'), orders: rows('Orders'), customers: rows('Customers').map(publicCustomerRow), staff: rows('Staff'), expenses: rows('Expenses') });
   }
   if (payload.action === 'saveSettings') {
     PROPS.setProperties({
@@ -248,6 +251,9 @@ function createOrder(book, payload) {
   if (!/^TBM-[A-Z0-9]{6,20}$/.test(id) || !clean(r['Customer name']) || !normalisePhone(r.Phone) || !lines.length) return json({ ok: false, error: 'Please complete your name, phone number and bag.' });
   const orders = ensureSheet(book, 'Orders');
   if (findRow(orders, id)) return json({ ok: false, error: 'Order already exists.' });
+  const account = payload.token ? accountFromToken(book, payload.token) : null;
+  if (payload.token && !account) return json({ ok: false, error: 'Your login has expired. Log in again to place this order.', loggedOut: true });
+  if (account) r.Phone = account.Phone;
   const priced = priceLines(book, lines);
   if (priced.error) return json({ ok: false, error: priced.error });
   const fee = publicSettings().deliveryFee;
@@ -261,7 +267,8 @@ function createOrder(book, payload) {
     'Total (₦)': total, 'Balance (₦)': total, 'Payment status': 'Awaiting payment', 'Order status': 'Awaiting payment',
     'Pay small small payments': Math.min(4, Math.max(0, Number(r['Pay small small payments']) || 0)), 'Payments confirmed': 0,
     'Internal note': '', 'Substitution note': '', 'Packing checked': false, 'Picked items': '[]',
-    'Lines': JSON.stringify(priced.lines), 'Created at': now, 'Paid at': '', 'Updated at': now
+    'Lines': JSON.stringify(priced.lines), 'Created at': now, 'Paid at': '', 'Updated at': now,
+    'Account': account ? String(account['Customer ID']) : ''
   };
   writeRecord(orders, order);
   decrementStock(ensureSheet(book, 'Products'), priced.need);
@@ -357,6 +364,238 @@ function applyStockDelta(sheet, record) {
   if (!row || record.__stockBase === undefined || record.__stockBase === null || record.__stockBase === '') return record;
   const current = Number(readRow(sheet, row).Stock || 0);
   return { ...record, Stock: Math.max(0, current + Number(record.Stock || 0) - Number(record.__stockBase || 0)) };
+}
+
+/* ---------- Customer accounts (phone + password) ----------
+ * Stored in the Customers tab, keyed by phone. Passwords are salted and hashed;
+ * sessions are random tokens whose hashes are kept per customer (max 5 devices).
+ * An account only shows orders placed while logged in, or older orders the
+ * customer claims with the order number (so a phone number alone reveals nothing).
+ */
+const ACCOUNT_SECRET_COLUMNS = ['Password hash', 'Password salt', 'Sessions', 'Claimed orders'];
+const SESSION_DAYS = 60;
+
+function publicCustomerRow(row) {
+  const copy = { ...row, 'Has account': Boolean(row['Password hash']) };
+  ACCOUNT_SECRET_COLUMNS.forEach(key => delete copy[key]);
+  return copy;
+}
+
+function hex(bytes) {
+  return bytes.map(b => ('0' + (b & 0xff).toString(16)).slice(-2)).join('');
+}
+
+function sha256(text) {
+  return hex(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(text), Utilities.Charset.UTF_8));
+}
+
+function accountPepper() {
+  let pepper = PROPS.getProperty('ACCOUNT_PEPPER');
+  if (!pepper) { pepper = Utilities.getUuid() + Utilities.getUuid(); PROPS.setProperty('ACCOUNT_PEPPER', pepper); }
+  return pepper;
+}
+
+function hashPassword(password, salt) {
+  let hash = `${salt}:${accountPepper()}:${password}`;
+  for (let i = 0; i < 400; i++) hash = sha256(hash + ':' + i);
+  return hash;
+}
+
+function randomToken() {
+  return (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
+}
+
+function attemptsCache() { return CacheService.getScriptCache(); }
+
+function tooManyAttempts(phone) {
+  return Number(attemptsCache().get('fail:' + phone) || 0) >= 5;
+}
+
+function recordFailure(phone) {
+  const cache = attemptsCache();
+  cache.put('fail:' + phone, String(Number(cache.get('fail:' + phone) || 0) + 1), 15 * 60);
+}
+
+function customersSheet(book) {
+  const sheet = ensureSheet(book, 'Customers');
+  return sheet;
+}
+
+function parseSessions(row) {
+  try { return JSON.parse(row.Sessions || '[]').filter(s => s && s.h && Number(s.e) > Date.now()); } catch (e) { return []; }
+}
+
+function parseClaims(row) {
+  try { return JSON.parse(row['Claimed orders'] || '[]'); } catch (e) { return []; }
+}
+
+function startSession(sheet, row) {
+  const secret = randomToken();
+  const sessions = parseSessions(row).slice(-4);
+  sessions.push({ h: sha256(secret), e: Date.now() + SESSION_DAYS * 864e5 });
+  writeRecord(sheet, { 'Customer ID': row['Customer ID'], 'Sessions': JSON.stringify(sessions), 'Last login at': new Date().toISOString() });
+  return `${row['Customer ID']}.${secret}`;
+}
+
+function accountFromToken(book, token) {
+  const [phone, secret] = String(token || '').split('.');
+  if (!phone || !secret) return null;
+  const sheet = customersSheet(book);
+  const rowNumber = findRow(sheet, phone);
+  if (!rowNumber) return null;
+  const row = readRow(sheet, rowNumber);
+  if (!row['Password hash']) return null;
+  const hash = sha256(secret);
+  return parseSessions(row).some(s => s.h === hash) ? row : null;
+}
+
+function accountView(row) {
+  return { name: row.Name || '', phone: row.Phone || '', address: row.Address || '', deliveryDay: row['Delivery day'] || '', createdAt: row['Account created at'] || '' };
+}
+
+function accountOrders(book, row) {
+  const id = String(row['Customer ID']);
+  const claims = new Set(parseClaims(row));
+  return readRows(book.getSheetByName('Orders'))
+    .filter(o => String(o.Account) === id || (claims.has(String(o['Order ID'])) && normalisePhone(o.Phone) === id))
+    .map(o => ({
+      id: o['Order ID'], items: o.Items || '', total: Number(o['Total (₦)'] || 0), dispatchFee: Number(o['Dispatch fee (₦)'] || 0),
+      status: o['Order status'] || 'Awaiting payment', paymentSubmitted: o['Payment status'] === 'Customer marked paid',
+      deliveryDay: o['Delivery day'] || '', urgent: String(o.Urgent).toLowerCase() === 'true',
+      installments: Number(o['Pay small small payments'] || 0), installmentsPaid: Number(o['Payments confirmed'] || 0),
+      balance: Number(o['Balance (₦)'] ?? o['Total (₦)'] ?? 0), createdAt: o['Created at'] ? new Date(o['Created at']).toISOString() : ''
+    }))
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+}
+
+// Adds guest orders to the account when the customer can name them (order number + same phone).
+function claimOrders(book, sheet, row, ids) {
+  const wanted = (Array.isArray(ids) ? ids : []).map(id => clean(id).toUpperCase()).filter(Boolean).slice(0, 50);
+  if (!wanted.length) return row;
+  const phone = String(row['Customer ID']);
+  const valid = readRows(book.getSheetByName('Orders')).filter(o => wanted.includes(String(o['Order ID'])) && normalisePhone(o.Phone) === phone).map(o => String(o['Order ID']));
+  if (!valid.length) return row;
+  const claims = [...new Set([...parseClaims(row), ...valid])].slice(-500);
+  writeRecord(sheet, { 'Customer ID': phone, 'Claimed orders': JSON.stringify(claims) });
+  return { ...row, 'Claimed orders': JSON.stringify(claims) };
+}
+
+function accountResponse(book, row, token) {
+  return json({ ok: true, token, account: accountView(row), orders: accountOrders(book, row) });
+}
+
+function validPassword(password) {
+  return typeof password === 'string' && password.length >= 6 && password.length <= 100;
+}
+
+const ACCOUNT_ACTIONS = {
+  register(book, p) {
+    const phone = normalisePhone(p.phone);
+    const name = clean(p.name);
+    if (!name) return json({ ok: false, error: 'Enter your name.' });
+    if (phone.length < 10 || phone.length > 15) return json({ ok: false, error: 'Enter a valid phone number.' });
+    if (!validPassword(p.password)) return json({ ok: false, error: 'Use a password of at least 6 characters.' });
+    return withLock(() => {
+      const sheet = customersSheet(book);
+      const existing = findRow(sheet, phone);
+      if (existing && readRow(sheet, existing)['Password hash']) return json({ ok: false, error: 'An account with this phone number already exists. Log in instead.', exists: true });
+      const salt = randomToken().slice(0, 16);
+      const now = new Date().toISOString();
+      writeRecord(sheet, {
+        'Customer ID': phone, 'Name': name, 'Phone': clean(p.phone), 'Address': clean(p.address),
+        'Delivery day': ['Monday', 'Wednesday', 'Friday'].includes(p.deliveryDay) ? p.deliveryDay : '',
+        'Account created at': now, 'Password salt': salt, 'Password hash': hashPassword(p.password, salt), 'Sessions': '[]'
+      });
+      let row = readRow(sheet, findRow(sheet, phone));
+      row = claimOrders(book, sheet, row, p.claimOrders);
+      const token = startSession(sheet, row);
+      return accountResponse(book, readRow(sheet, findRow(sheet, phone)), token);
+    });
+  },
+  login(book, p) {
+    const phone = normalisePhone(p.phone);
+    if (!phone || typeof p.password !== 'string') return json({ ok: false, error: 'Enter your phone number and password.' });
+    if (tooManyAttempts(phone)) return json({ ok: false, error: 'Too many wrong attempts. Try again in 15 minutes.' });
+    return withLock(() => {
+      const sheet = customersSheet(book);
+      const rowNumber = findRow(sheet, phone);
+      const row = rowNumber ? readRow(sheet, rowNumber) : null;
+      if (!row || !row['Password hash'] || hashPassword(p.password, row['Password salt']) !== row['Password hash']) {
+        recordFailure(phone);
+        return json({ ok: false, error: 'Phone number or password is not correct.' });
+      }
+      attemptsCache().remove('fail:' + phone);
+      const claimed = claimOrders(book, sheet, row, p.claimOrders);
+      const token = startSession(sheet, claimed);
+      return accountResponse(book, readRow(sheet, rowNumber), token);
+    });
+  },
+  account(book, p) {
+    const row = accountFromToken(book, p.token);
+    if (!row) return json({ ok: false, error: 'Please log in again.', loggedOut: true });
+    return accountResponse(book, row, p.token);
+  },
+  updateAccount(book, p) {
+    return withLock(() => {
+      const row = accountFromToken(book, p.token);
+      if (!row) return json({ ok: false, error: 'Please log in again.', loggedOut: true });
+      const name = clean(p.name);
+      if (!name) return json({ ok: false, error: 'Enter your name.' });
+      const sheet = customersSheet(book);
+      writeRecord(sheet, { 'Customer ID': row['Customer ID'], 'Name': name, 'Address': clean(p.address), 'Delivery day': ['Monday', 'Wednesday', 'Friday'].includes(p.deliveryDay) ? p.deliveryDay : '' });
+      return accountResponse(book, readRow(sheet, findRow(sheet, row['Customer ID'])), p.token);
+    });
+  },
+  changePassword(book, p) {
+    return withLock(() => {
+      const row = accountFromToken(book, p.token);
+      if (!row) return json({ ok: false, error: 'Please log in again.', loggedOut: true });
+      if (hashPassword(String(p.currentPassword || ''), row['Password salt']) !== row['Password hash']) return json({ ok: false, error: 'Your current password is not correct.' });
+      if (!validPassword(p.newPassword)) return json({ ok: false, error: 'Use a new password of at least 6 characters.' });
+      const sheet = customersSheet(book);
+      const salt = randomToken().slice(0, 16);
+      writeRecord(sheet, { 'Customer ID': row['Customer ID'], 'Password salt': salt, 'Password hash': hashPassword(p.newPassword, salt), 'Sessions': '[]' });
+      const token = startSession(sheet, readRow(sheet, findRow(sheet, row['Customer ID'])));
+      return accountResponse(book, readRow(sheet, findRow(sheet, row['Customer ID'])), token);
+    });
+  },
+  claimOrder(book, p) {
+    return withLock(() => {
+      const row = accountFromToken(book, p.token);
+      if (!row) return json({ ok: false, error: 'Please log in again.', loggedOut: true });
+      const sheet = customersSheet(book);
+      const before = parseClaims(row).length;
+      const updated = claimOrders(book, sheet, row, [p.orderId]);
+      if (parseClaims(updated).length === before) return json({ ok: false, error: 'No order with that number was placed with your phone number.' });
+      return accountResponse(book, updated, p.token);
+    });
+  },
+  logout(book, p) {
+    return withLock(() => {
+      const row = accountFromToken(book, p.token);
+      if (row) {
+        const hash = sha256(String(p.token).split('.')[1]);
+        writeRecord(customersSheet(book), { 'Customer ID': row['Customer ID'], 'Sessions': JSON.stringify(parseSessions(row).filter(s => s.h !== hash)) });
+      }
+      return json({ ok: true });
+    });
+  }
+};
+
+// Sheet menu: give a customer a temporary password (e.g. sent on WhatsApp).
+function resetCustomerPassword() {
+  const ui = SpreadsheetApp.getUi();
+  const answer = ui.prompt("Reset a customer's password", 'Customer phone number:', ui.ButtonSet.OK_CANCEL);
+  if (answer.getSelectedButton() !== ui.Button.OK) return;
+  const phone = normalisePhone(answer.getResponseText());
+  const sheet = customersSheet(spreadsheet());
+  const rowNumber = findRow(sheet, phone);
+  if (!rowNumber || !readRow(sheet, rowNumber)['Password hash']) { ui.alert('No customer account uses that phone number.'); return; }
+  const temporary = String(Math.floor(100000 + Math.random() * 900000)) + 'tb';
+  const salt = randomToken().slice(0, 16);
+  writeRecord(sheet, { 'Customer ID': phone, 'Password salt': salt, 'Password hash': hashPassword(temporary, salt), 'Sessions': '[]' });
+  attemptsCache().remove('fail:' + phone);
+  ui.alert(`Temporary password for ${phone}:\n\n${temporary}\n\nSend it to the customer. They should change it in Account › Change password.`);
 }
 
 /* ---------- Helpers ---------- */

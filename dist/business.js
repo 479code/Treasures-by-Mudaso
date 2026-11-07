@@ -574,3 +574,207 @@ render = function (page) {
   if (connectionUnlocked && target !== 'owner-more') lockConnection();
   return renderWithConnectionLock(page);
 };
+
+/* ---------- Customer accounts (phone + password) ----------
+ * Optional: guests can still check out. Logged-in customers get their details
+ * filled in and see every order on their account from any phone.
+ */
+const accountStorageKey = 'treasures-account';
+let accountSession = readJson(accountStorageKey, null);
+let accountMode = 'login';
+let accountBusy = false;
+
+function saveAccountSession() {
+  try { accountSession ? localStorage.setItem(accountStorageKey, JSON.stringify(accountSession)) : localStorage.removeItem(accountStorageKey); } catch (e) {}
+}
+const ownerContext = () => ownerUnlocked || location.hash === '#owner';
+const accountFirstName = () => String(accountSession?.account?.name || '').split(' ')[0];
+const deviceOrderIds = () => orders.map(o => o.id).filter(id => /^TBM-/.test(String(id)));
+
+function mapAccountOrder(o) {
+  return { ...o, name: accountSession?.account?.name || '', phone: accountSession?.account?.phone || '', address: '', type: { 'Awaiting payment': 'payment', 'Packing': 'packing', 'Out for delivery': 'delivery' }[o.status] || '' };
+}
+
+function applyAccount(res) {
+  accountSession = { token: res.token, account: res.account };
+  saveAccountSession();
+  customerProfile = { ...customerProfile, name: res.account.name, phone: res.account.phone, address: res.account.address || customerProfile.address || '', day: res.account.deliveryDay || customerProfile.day || 'Wednesday' };
+  saveCustomerProfile();
+  if (!ownerContext()) { orders = (res.orders || []).map(mapAccountOrder); saveOrders(); selectedOrderId = orders[0]?.id || ''; }
+}
+
+function clearAccount() {
+  accountSession = null;
+  saveAccountSession();
+  if (!ownerContext()) { orders = []; saveOrders(); selectedOrderId = ''; }
+  customerProfile = { name: '', phone: '', address: '', day: 'Wednesday' };
+  saveCustomerProfile();
+}
+
+async function accountCall(body) {
+  try {
+    const res = await postPublic(body);
+    if (res && res.loggedOut) { clearAccount(); showToast('Please log in again.'); render('account'); }
+    return res || { ok: false, error: 'No response from the shop.' };
+  } catch (e) {
+    return { ok: false, error: 'Could not reach the shop. Check your connection and try again.' };
+  }
+}
+
+// Orders placed while logged in are saved to the account.
+const postPublicWithAccount = postPublic;
+postPublic = function (body) {
+  return postPublicWithAccount(body && body.action === 'createOrder' && accountSession ? { ...body, token: accountSession.token } : body);
+};
+
+function accountIcon() {
+  return '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3.6"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/></svg>';
+}
+
+const customerHeaderWithAccount = customerHeader;
+customerHeader = function (back) {
+  const view = customerHeaderWithAccount(back);
+  if (back) return view;
+  const label = accountSession ? `Your account (${esc(accountFirstName())})` : 'Log in or create an account';
+  return view.replace('<button class="bag-button"', `<button class="round-button account-button ${accountSession ? 'signed-in' : ''}" data-page="account" aria-label="${label}">${accountIcon()}</button><button class="bag-button"`);
+};
+
+function supportLink(text) {
+  return businessRules.whatsApp ? `<a class="support-link" target="_blank" rel="noreferrer" href="https://wa.me/${String(businessRules.whatsApp).replace(/\D/g, '')}?text=${encodeURIComponent(text)}">` : '';
+}
+
+function accountLoggedOut() {
+  const register = accountMode === 'register';
+  const phone = esc(customerProfile.phone || '');
+  const name = esc(customerProfile.name || '');
+  const forgot = businessRules.whatsApp ? `${supportLink('Hello Treasures by Mudaso, I forgot my account password.')}Forgot your password? Message us</a>` : '';
+  const form = register
+    ? `<form id="account-register-form" class="form-card"><label>Full name<input required name="name" value="${name}" autocomplete="name" placeholder="Your name"/></label><label>Phone number<input required name="phone" value="${phone}" inputmode="tel" autocomplete="tel" placeholder="e.g. 0803 123 4567"/></label><label>Password<input required name="password" type="password" minlength="6" autocomplete="new-password" placeholder="At least 6 characters"/></label><label>Confirm password<input required name="confirm" type="password" minlength="6" autocomplete="new-password"/></label><label>Delivery address <span>(optional)</span><textarea name="address" placeholder="House number, street, area and city">${esc(customerProfile.address || '')}</textarea></label><button class="button" type="submit">Create account</button></form>`
+    : `<form id="account-login-form" class="form-card"><label>Phone number<input required name="phone" value="${phone}" inputmode="tel" autocomplete="tel" placeholder="The number you signed up with"/></label><label>Password<input required name="password" type="password" autocomplete="current-password"/></label><button class="button" type="submit">Log in</button>${forgot}</form>`;
+  return `<section class="screen account-screen">${customerHeader('home')}<div class="eyebrow">My account</div><h1>${register ? 'Create your account' : 'Welcome back'}</h1><p class="muted">Save your delivery details and see all your orders on any phone.</p><div class="account-tabs" role="tablist"><button role="tab" aria-selected="${!register}" class="${register ? '' : 'active'}" data-account-mode="login">Log in</button><button role="tab" aria-selected="${register}" class="${register ? 'active' : ''}" data-account-mode="register">Create account</button></div>${form}<p class="account-guest">No account? You can still <button class="link" data-page="shop">shop as a guest</button>.</p></section>${customerNav('account')}`;
+}
+
+function accountLoggedIn() {
+  const a = accountSession.account;
+  const list = orders.length
+    ? orders.map(o => `<button class="account-order" data-track-order="${esc(o.id)}"><div><b>${esc(o.id)}</b><span>${esc(o.items)}</span><small>${o.createdAt ? new Date(o.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) + ' · ' : ''}${esc(o.deliveryDay || 'Wednesday')} delivery</small></div><div><em class="status ${o.type || ''}">${esc(o.status)}</em><strong>${money(o.total || 0)}</strong></div></button>`).join('')
+    : '<div class="empty-catalogue"><b>No orders on your account yet.</b><span>Orders you place while logged in appear here.</span></div>';
+  const days = ['Monday', 'Wednesday', 'Friday'].map(d => `<option ${a.deliveryDay === d ? 'selected' : ''}>${d}</option>`).join('');
+  return `<section class="screen account-screen">${customerHeader('home')}<div class="eyebrow">My account</div><h1>Hi ${esc(accountFirstName() || 'there')}.</h1><p class="muted">Signed in with ${esc(a.phone)}.</p>
+  <div class="section-head"><h2>My orders</h2><span class="queue-count">${orders.length} order${orders.length === 1 ? '' : 's'}</span></div><div class="account-orders">${list}</div>
+  <form id="account-claim-form" class="account-claim"><small>Ordered before you had an account? Add it with its order number.</small><div><input name="orderId" required placeholder="e.g. TBM-12345678ABC" autocapitalize="characters"/><button class="button secondary" type="submit">Add order</button></div></form>
+  <div class="section-head"><h2>My details</h2></div><form id="account-profile-form" class="form-card"><label>Full name<input required name="name" value="${esc(a.name)}" autocomplete="name"/></label><label>Phone number<input value="${esc(a.phone)}" readonly aria-readonly="true"/><small class="delivery-help">Your phone number is your login, so it can't be changed here.</small></label><label>Delivery address<textarea name="address" placeholder="House number, street, area and city">${esc(a.address)}</textarea></label><label>Usual delivery day<select name="deliveryDay"><option value="">No preference</option>${days}</select></label><button class="button" type="submit">Save details</button></form>
+  <details class="account-password"><summary>Change password</summary><form id="account-password-form" class="form-card"><label>Current password<input required name="currentPassword" type="password" autocomplete="current-password"/></label><label>New password<input required name="newPassword" type="password" minlength="6" autocomplete="new-password" placeholder="At least 6 characters"/></label><button class="button secondary" type="submit">Change password</button><small class="delivery-help">You'll stay logged in here and be logged out everywhere else.</small></form></details>
+  <button class="owner-lock" data-account-logout>Log out</button></section>${customerNav('account')}`;
+}
+
+function accountPage() { return accountSession ? accountLoggedIn() : accountLoggedOut(); }
+
+const renderWithAccounts = render;
+render = function (page) {
+  if (page === 'account') {
+    renderedAppPage = 'account';
+    document.querySelector('#app').innerHTML = accountPage();
+    if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+    return;
+  }
+  return renderWithAccounts(page);
+};
+
+// Checkout: logged-in customers order under their account phone.
+const checkoutWithAccount = checkout;
+checkout = function () {
+  const view = checkoutWithAccount();
+  if (accountSession) {
+    return view.replace('<label>Phone number<input required name="phone"', '<label>Phone number<input required readonly name="phone"')
+      .replace('<form id="checkout-form"', `<p class="account-nudge signed"><span>Ordering as <b>${esc(accountSession.account.name)}</b> — saved to your account.</span></p><form id="checkout-form"`);
+  }
+  return view.replace('<form id="checkout-form"', '<p class="account-nudge"><span>Have an account?</span> <button class="link" type="button" data-page="account">Log in</button> <span>or continue as a guest.</span></p><form id="checkout-form"');
+};
+
+// After a guest order: offer an account so the order can be seen anywhere.
+const confirmationWithAccount = confirmation;
+confirmation = function () {
+  const view = confirmationWithAccount();
+  if (accountSession) return view;
+  return view.replace('<button class="button" data-page="orders">Track my order</button>', '<div class="account-nudge confirm"><b>Create a free account</b><span>See this order and future orders on any phone, and skip typing your details next time.</span><button class="button secondary" data-account-signup>Create account</button></div><button class="button" data-page="orders">Track my order</button>');
+};
+
+const customerOrdersWithAccount = customerOrders;
+customerOrders = function () {
+  const view = customerOrdersWithAccount();
+  if (!accountSession) return view.replace('</section>', '<p class="account-guest">Have an account? <button class="link" data-page="account">Log in</button> to see all your orders.</p></section>');
+  return view.replace('No orders on this device yet.', 'No orders on your account yet.').replace('Your placed orders will appear here.', 'Orders you place while logged in appear here.');
+};
+
+function setBusy(form, busy) {
+  accountBusy = busy;
+  const button = form?.querySelector('[type="submit"]');
+  if (button) { button.disabled = busy; if (busy) button.dataset.label = button.textContent, button.textContent = 'Please wait…'; else if (button.dataset.label) button.textContent = button.dataset.label; }
+}
+
+document.addEventListener('click', event => {
+  const mode = event.target.closest('[data-account-mode]');
+  if (mode) { accountMode = mode.dataset.accountMode; render('account'); return; }
+  if (event.target.closest('[data-account-signup]')) {
+    const order = orders.find(o => o.id === selectedOrderId);
+    if (order) customerProfile = { ...customerProfile, name: order.name || customerProfile.name, phone: order.phone || customerProfile.phone, address: order.address || customerProfile.address };
+    accountMode = 'register'; render('account'); return;
+  }
+  if (event.target.closest('[data-account-logout]')) {
+    const token = accountSession?.token;
+    clearAccount();
+    if (token) postPublic({ action: 'logout', token }).catch(() => {});
+    accountMode = 'login';
+    showToast('You are logged out.');
+    render('account');
+  }
+});
+
+document.addEventListener('submit', async event => {
+  const form = event.target;
+  const id = form.id;
+  if (!['account-login-form', 'account-register-form', 'account-profile-form', 'account-password-form', 'account-claim-form'].includes(id)) return;
+  event.preventDefault(); event.stopImmediatePropagation();
+  if (accountBusy) return;
+  const f = form.elements;
+  const phoneDigits = value => String(value || '').replace(/\D/g, '');
+  let body;
+  if (id === 'account-login-form') {
+    if (phoneDigits(f.phone.value).length < 10) { showToast('Enter the phone number you signed up with.'); return; }
+    body = { action: 'login', phone: f.phone.value.trim(), password: f.password.value, claimOrders: deviceOrderIds() };
+  } else if (id === 'account-register-form') {
+    if (phoneDigits(f.phone.value).length < 10) { showToast('Enter a valid phone number.'); return; }
+    if (f.password.value.length < 6) { showToast('Use a password of at least 6 characters.'); return; }
+    if (f.password.value !== f.confirm.value) { showToast('The passwords do not match.'); return; }
+    body = { action: 'register', name: f.name.value.trim(), phone: f.phone.value.trim(), password: f.password.value, address: f.address.value.trim(), claimOrders: deviceOrderIds() };
+  } else if (id === 'account-profile-form') {
+    body = { action: 'updateAccount', token: accountSession?.token, name: f.name.value.trim(), address: f.address.value.trim(), deliveryDay: f.deliveryDay.value };
+  } else if (id === 'account-password-form') {
+    if (f.newPassword.value.length < 6) { showToast('Use a new password of at least 6 characters.'); return; }
+    body = { action: 'changePassword', token: accountSession?.token, currentPassword: f.currentPassword.value, newPassword: f.newPassword.value };
+  } else {
+    body = { action: 'claimOrder', token: accountSession?.token, orderId: f.orderId.value.trim().toUpperCase() };
+  }
+  setBusy(form, true);
+  const res = await accountCall(body);
+  setBusy(form, false);
+  if (!res.ok) {
+    if (res.exists) { accountMode = 'login'; render('account'); }
+    if (!res.loggedOut) showToast(res.error || 'Something went wrong. Please try again.');
+    return;
+  }
+  applyAccount(res);
+  showToast({ 'account-login-form': `Welcome back, ${accountFirstName()}.`, 'account-register-form': 'Your account is ready.', 'account-profile-form': 'Your details are saved.', 'account-password-form': 'Password changed.', 'account-claim-form': 'Order added to your account.' }[id]);
+  render('account');
+}, true);
+
+// Keep the account and its orders fresh when the app opens.
+if (accountSession && !ownerContext()) {
+  accountCall({ action: 'account', token: accountSession.token }).then(res => {
+    if (!res.ok) return;
+    applyAccount(res);
+    if (['account', 'orders'].includes(renderedAppPage)) render(renderedAppPage);
+    else if (renderedAppPage === 'home') render('home');
+  });
+}
