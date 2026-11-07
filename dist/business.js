@@ -74,7 +74,8 @@ function onOwnerData(data) {
   });
   savePackages();
   const orderRows = byId(data.orders, 'Order ID');
-  orders.forEach(item => {
+  const ownerList = ownerOrderList();
+  ownerList.forEach(item => {
     const row = orderRows.get(String(item.id));
     if (!row) return;
     item.subtotal = Number(row['Subtotal (₦)'] || 0);
@@ -83,7 +84,7 @@ function onOwnerData(data) {
     item.createdAt = isoOrEmpty(row['Created at']) || item.createdAt;
     item.paidAt = isoOrEmpty(row['Paid at']) || (item.status !== 'Awaiting payment' ? item.createdAt : '');
   });
-  saveOrders();
+  setOwnerOrders(ownerList);
   if (Array.isArray(data.expenses)) {
     expenses = data.expenses.filter(row => row['Expense ID'] && String(row.Deleted).toLowerCase() !== 'true').map(row => ({ id: String(row['Expense ID']), date: row.Date ? dayKey(row.Date) : dayKey(Date.now()), category: row.Category || 'Other', description: String(row.Description || ''), amount: Number(row['Amount (₦)'] || 0) }));
     saveExpenses();
@@ -589,7 +590,7 @@ function saveAccountSession() {
 }
 const ownerContext = () => ownerUnlocked || location.hash === '#owner';
 const accountFirstName = () => String(accountSession?.account?.name || '').split(' ')[0];
-const deviceOrderIds = () => orders.map(o => o.id).filter(id => /^TBM-/.test(String(id)));
+const deviceOrderIds = () => customerOrderList().map(o => o.id).filter(id => /^TBM-/.test(String(id)));
 
 function mapAccountOrder(o) {
   return { ...o, name: accountSession?.account?.name || '', phone: accountSession?.account?.phone || '', address: '', type: { 'Awaiting payment': 'payment', 'Packing': 'packing', 'Out for delivery': 'delivery' }[o.status] || '' };
@@ -600,13 +601,13 @@ function applyAccount(res) {
   saveAccountSession();
   customerProfile = { ...customerProfile, name: res.account.name, phone: res.account.phone, address: res.account.address || customerProfile.address || '', day: res.account.deliveryDay || customerProfile.day || 'Wednesday' };
   saveCustomerProfile();
-  if (!ownerContext()) { orders = (res.orders || []).map(mapAccountOrder); saveOrders(); selectedOrderId = orders[0]?.id || ''; }
+  setCustomerOrders((res.orders || []).map(mapAccountOrder));
 }
 
 function clearAccount() {
   accountSession = null;
   saveAccountSession();
-  if (!ownerContext()) { orders = []; saveOrders(); selectedOrderId = ''; }
+  setCustomerOrders([]);
   customerProfile = { name: '', phone: '', address: '', day: 'Wednesday' };
   saveCustomerProfile();
 }
@@ -770,7 +771,7 @@ document.addEventListener('submit', async event => {
 }, true);
 
 // Keep the account and its orders fresh when the app opens.
-if (accountSession && !ownerContext()) {
+if (accountSession) {
   accountCall({ action: 'account', token: accountSession.token }).then(res => {
     if (!res.ok) return;
     applyAccount(res);
@@ -778,3 +779,71 @@ if (accountSession && !ownerContext()) {
     else if (renderedAppPage === 'home') render('home');
   });
 }
+
+/* ---------- Separate owner and customer order lists ----------
+ * The owner app downloads every order; customers must only ever see their own.
+ * Each device keeps two lists: the owner list (treasures-orders) and the
+ * customer's own list (treasures-my-orders: orders placed or tracked here, or
+ * the logged-in account's orders). `orders` points at whichever list belongs
+ * to the screen being shown, so customer screens can never read owner data.
+ */
+const myOrdersStorageKey = 'treasures-my-orders';
+const CUSTOMER_PAGES = ['home', 'shop', 'packages', 'package-detail', 'orders', 'bag', 'checkout', 'confirmation', 'account'];
+let orderContext = 'owner';            // `orders` currently holds the owner list (as loaded by app.js)
+let myOrders = (() => {
+  try {
+    const saved = localStorage.getItem(myOrdersStorageKey);
+    if (saved) return JSON.parse(saved);
+    // First run of this version: a customer-only phone's existing list is its own orders.
+    const ownerDevice = localStorage.getItem(ownerPinKey) || localStorage.getItem(sheetOwnerKeyStorageKey);
+    return ownerDevice ? [] : JSON.parse(localStorage.getItem(ordersStorageKey) || '[]');
+  } catch (e) { return []; }
+})();
+
+function writeMyOrders() { try { localStorage.setItem(myOrdersStorageKey, JSON.stringify(myOrders)); } catch (e) {} }
+writeMyOrders();
+
+const saveOrdersShared = saveOrders;
+saveOrders = function () {
+  if (orderContext === 'customer') { myOrders = orders; writeMyOrders(); }
+  else saveOrdersShared();
+};
+
+function customerOrderList() { return orderContext === 'customer' ? orders : myOrders; }
+function ownerOrderList() { return orderContext === 'owner' ? orders : readJson(ordersStorageKey, []); }
+
+function setCustomerOrders(list) {
+  myOrders = list;
+  writeMyOrders();
+  if (orderContext === 'customer') orders = myOrders;
+  selectedOrderId = myOrders[0]?.id || '';
+}
+
+function setOwnerOrders(list) {
+  if (orderContext === 'owner') { orders = list; saveOrdersShared(); }
+  else { try { localStorage.setItem(ordersStorageKey, JSON.stringify(list)); } catch (e) {} }
+}
+
+function useOrderContext(context) {
+  if (context === orderContext) return;
+  if (context === 'customer') {
+    saveOrdersShared();                       // keep the owner list safe
+    orders = myOrders;
+    if (!orders.some(o => o.id === selectedOrderId)) selectedOrderId = orders[0]?.id || '';
+  } else {
+    myOrders = orders; writeMyOrders();
+    orders = readJson(ordersStorageKey, []);
+  }
+  orderContext = context;
+}
+
+const renderWithOrderContext = render;
+render = function (page) {
+  const target = page || (location.hash === '#owner' ? 'owner-overview' : 'home');
+  useOrderContext(CUSTOMER_PAGES.includes(target) ? 'customer' : 'owner');
+  return renderWithOrderContext(page);
+};
+
+// Switch now: app.js drew the first screen before this file loaded.
+useOrderContext(location.hash === '#owner' ? 'owner' : 'customer');
+if (orderContext === 'customer' && ['orders', 'confirmation', 'account'].includes(renderedAppPage)) render(renderedAppPage);
