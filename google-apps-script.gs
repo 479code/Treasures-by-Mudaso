@@ -1213,7 +1213,15 @@ function ensureSheet(book, name) {
   if (sheet) {
     const current = sheet.getLastColumn() ? headerRow(sheet) : [];
     const missing = SHEET_HEADERS[name].filter(header => !current.includes(header));
-    if (missing.length) sheet.getRange(1, current.filter(String).length + 1, 1, missing.length).setValues([missing]);
+    if (missing.length) {
+      // New headers go after the last named column. If empty columns were deleted,
+      // add room first so writing past the edge of the tab can't fail.
+      let last = current.length;
+      while (last > 0 && !String(current[last - 1]).trim()) last--;
+      const needed = last + missing.length - sheet.getMaxColumns();
+      if (needed > 0) sheet.insertColumnsAfter(sheet.getMaxColumns(), needed);
+      sheet.getRange(1, last + 1, 1, missing.length).setValues([missing]);
+    }
     return sheet;
   }
   sheet = book.insertSheet(name);
