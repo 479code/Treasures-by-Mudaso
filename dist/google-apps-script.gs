@@ -235,8 +235,22 @@ function doGet(event) {
 
 /* ---------- Web app: writes ---------- */
 
+// Every web request goes through here, so a crash still returns JSON (never an error page)
+// and the reason is written to Executions › Cloud logs.
 function doPost(event) {
-  const payload = JSON.parse(event.postData && event.postData.contents || '{}');
+  let action = '';
+  try {
+    const payload = JSON.parse(event.postData && event.postData.contents || '{}');
+    action = payload.action || '';
+    return handlePost(payload);
+  } catch (error) {
+    console.error(`doPost ${action} failed: ${error && error.stack || error}`);
+    const busy = /lock|timed out|too many/i.test(String(error));
+    return json({ ok: false, serverError: true, error: busy ? 'The shop is busy right now. Please try again in a moment.' : 'Something went wrong on our side. Please try again.', detail: String(error && error.message || error).slice(0, 200) });
+  }
+}
+
+function handlePost(payload) {
   const book = spreadsheet();
   if (payload.action === 'createOrder') { maybeExpireUnpaid(book); return withLock(() => createOrder(book, payload)); }
   if (payload.action === 'markPaid') return withLock(() => markPaid(book, payload));
