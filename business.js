@@ -584,6 +584,7 @@ const accountStorageKey = 'treasures-account';
 let accountSession = readJson(accountStorageKey, null);
 let accountMode = 'login';
 let accountBusy = false;
+let resetState = { phone: '', email: '', sentAt: 0 };
 
 function saveAccountSession() {
   try { accountSession ? localStorage.setItem(accountStorageKey, JSON.stringify(accountSession)) : localStorage.removeItem(accountStorageKey); } catch (e) {}
@@ -644,13 +645,38 @@ function supportLink(text) {
   return businessRules.whatsApp ? `<a class="support-link" target="_blank" rel="noreferrer" href="https://wa.me/${String(businessRules.whatsApp).replace(/\D/g, '')}?text=${encodeURIComponent(text)}">` : '';
 }
 
+function forgotWhatsApp(phone) {
+  return supportLink(`Hello Treasures by Mudaso, I forgot my account password. My account phone number is ${phone || '(please add)'}.`);
+}
+
+function accountRecovery() {
+  const phone = esc(resetState.phone || customerProfile.phone || '');
+  const back = '<p class="account-guest"><button class="link" data-account-mode="login">‹ Back to log in</button></p>';
+  if (accountMode === 'forgot') {
+    return `<section class="screen account-screen">${customerHeader('home')}<div class="eyebrow">My account</div><h1>Forgot your password?</h1><p class="muted">Enter the phone number you signed up with. We'll email a 6-digit code to the email saved on your account.</p>
+    <form id="account-forgot-form" class="form-card"><label>Phone number<input required name="phone" value="${phone}" inputmode="tel" autocomplete="tel" placeholder="The number you signed up with"/></label><button class="button" type="submit">Email me a code</button></form>${back}</section>${customerNav('account')}`;
+  }
+  if (accountMode === 'no-email') {
+    const wa = forgotWhatsApp(resetState.phone);
+    return `<section class="screen account-screen">${customerHeader('home')}<div class="eyebrow">My account</div><h1>No email on this account</h1><p class="muted">This account doesn't have an email address yet, so we can't send a code. Message us and we'll reset it for you.</p>
+    ${wa ? `${wa.replace('class="support-link"', 'class="button reset-wa"')}Message us on WhatsApp</a>` : '<p class="muted">Please contact the shop to reset your password.</p>'}
+    <p class="account-guest">After you log in, add your email under <b>My details</b> so you can reset it yourself next time.</p>${back}</section>${customerNav('account')}`;
+  }
+  // accountMode === 'reset'
+  const wait = Math.max(0, 60 - Math.floor((Date.now() - resetState.sentAt) / 1000));
+  return `<section class="screen account-screen">${customerHeader('home')}<div class="eyebrow">My account</div><h1>Check your email</h1><p class="muted">We sent a 6-digit code to <b>${esc(resetState.email)}</b>. It works for 15 minutes. Check your spam folder if you can't see it.</p>
+  <form id="account-reset-form" class="form-card"><label>6-digit code<input required name="code" class="reset-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="••••••"/></label><label>New password<input required name="newPassword" type="password" minlength="6" autocomplete="new-password" placeholder="At least 6 characters"/></label><label>Confirm new password<input required name="confirm" type="password" minlength="6" autocomplete="new-password"/></label><button class="button" type="submit">Set new password</button><small class="delivery-help">You'll be logged in here and logged out on other devices.</small></form>
+  <p class="account-guest">Didn't get it? <button class="link" data-reset-resend ${wait ? `disabled data-wait="${wait}"` : ''}>${wait ? `Send again in ${wait}s` : 'Send a new code'}</button>${businessRules.whatsApp ? ` · ${forgotWhatsApp(resetState.phone)}Message us</a>` : ''}</p>${back}</section>${customerNav('account')}`;
+}
+
 function accountLoggedOut() {
+  if (['forgot', 'reset', 'no-email'].includes(accountMode)) return accountRecovery();
   const register = accountMode === 'register';
   const phone = esc(customerProfile.phone || '');
   const name = esc(customerProfile.name || '');
-  const forgot = businessRules.whatsApp ? `${supportLink('Hello Treasures by Mudaso, I forgot my account password.')}Forgot your password? Message us</a>` : '';
+  const forgot = '<button type="button" class="link forgot-link" data-account-mode="forgot">Forgot your password?</button>';
   const form = register
-    ? `<form id="account-register-form" class="form-card"><label>Full name<input required name="name" value="${name}" autocomplete="name" placeholder="Your name"/></label><label>Phone number<input required name="phone" value="${phone}" inputmode="tel" autocomplete="tel" placeholder="e.g. 0803 123 4567"/></label><label>Password<input required name="password" type="password" minlength="6" autocomplete="new-password" placeholder="At least 6 characters"/></label><label>Confirm password<input required name="confirm" type="password" minlength="6" autocomplete="new-password"/></label><label>Delivery address <span>(optional)</span><textarea name="address" placeholder="House number, street, area and city">${esc(customerProfile.address || '')}</textarea></label><button class="button" type="submit">Create account</button></form>`
+    ? `<form id="account-register-form" class="form-card"><label>Full name<input required name="name" value="${name}" autocomplete="name" placeholder="Your name"/></label><label>Phone number<input required name="phone" value="${phone}" inputmode="tel" autocomplete="tel" placeholder="e.g. 0803 123 4567"/></label><label>Email <span>(optional)</span><input name="email" type="email" autocomplete="email" placeholder="you@example.com"/><small class="delivery-help">Lets you reset your password yourself if you forget it.</small></label><label>Password<input required name="password" type="password" minlength="6" autocomplete="new-password" placeholder="At least 6 characters"/></label><label>Confirm password<input required name="confirm" type="password" minlength="6" autocomplete="new-password"/></label><label>Delivery address <span>(optional)</span><textarea name="address" placeholder="House number, street, area and city">${esc(customerProfile.address || '')}</textarea></label><button class="button" type="submit">Create account</button></form>`
     : `<form id="account-login-form" class="form-card"><label>Phone number<input required name="phone" value="${phone}" inputmode="tel" autocomplete="tel" placeholder="The number you signed up with"/></label><label>Password<input required name="password" type="password" autocomplete="current-password"/></label><button class="button" type="submit">Log in</button>${forgot}</form>`;
   return `<section class="screen account-screen">${customerHeader('home')}<div class="eyebrow">My account</div><h1>${register ? 'Create your account' : 'Welcome back'}</h1><p class="muted">Save your delivery details and see all your orders on any phone.</p><div class="account-tabs" role="tablist"><button role="tab" aria-selected="${!register}" class="${register ? '' : 'active'}" data-account-mode="login">Log in</button><button role="tab" aria-selected="${register}" class="${register ? 'active' : ''}" data-account-mode="register">Create account</button></div>${form}<p class="account-guest">No account? You can still <button class="link" data-page="shop">shop as a guest</button>.</p></section>${customerNav('account')}`;
 }
@@ -661,10 +687,10 @@ function accountLoggedIn() {
     ? orders.map(o => `<button class="account-order" data-track-order="${esc(o.id)}"><div><b>${esc(o.id)}</b><span>${esc(o.items)}</span><small>${o.createdAt ? new Date(o.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) + ' · ' : ''}${esc(o.deliveryDay || 'Wednesday')} delivery</small></div><div><em class="status ${o.type || ''}">${esc(o.status)}</em><strong>${money(o.total || 0)}</strong></div></button>`).join('')
     : '<div class="empty-catalogue"><b>No orders on your account yet.</b><span>Orders you place while logged in appear here.</span></div>';
   const days = ['Monday', 'Wednesday', 'Friday'].map(d => `<option ${a.deliveryDay === d ? 'selected' : ''}>${d}</option>`).join('');
-  return `<section class="screen account-screen">${customerHeader('home')}<div class="eyebrow">My account</div><h1>Hi ${esc(accountFirstName() || 'there')}.</h1><p class="muted">Signed in with ${esc(a.phone)}.</p>
+  return `<section class="screen account-screen">${customerHeader('home')}<div class="eyebrow">My account</div><h1>Hi ${esc(accountFirstName() || 'there')}.</h1><p class="muted">Signed in with ${esc(a.phone)}.</p>${a.email ? '' : '<button class="account-nudge email-nudge" data-focus-email><b>Add your email</b><span>So you can reset your password yourself if you ever forget it.</span></button>'}
   <div class="section-head"><h2>My orders</h2><span class="queue-count">${orders.length} order${orders.length === 1 ? '' : 's'}</span></div><div class="account-orders">${list}</div>
   <form id="account-claim-form" class="account-claim"><small>Ordered before you had an account? Add it with its order number.</small><div><input name="orderId" required placeholder="e.g. TBM-12345678ABC" autocapitalize="characters"/><button class="button secondary" type="submit">Add order</button></div></form>
-  <div class="section-head"><h2>My details</h2></div><form id="account-profile-form" class="form-card"><label>Full name<input required name="name" value="${esc(a.name)}" autocomplete="name"/></label><label>Phone number<input value="${esc(a.phone)}" readonly aria-readonly="true"/><small class="delivery-help">Your phone number is your login, so it can't be changed here.</small></label><label>Delivery address<textarea name="address" placeholder="House number, street, area and city">${esc(a.address)}</textarea></label><label>Usual delivery day<select name="deliveryDay"><option value="">No preference</option>${days}</select></label><button class="button" type="submit">Save details</button></form>
+  <div class="section-head"><h2>My details</h2></div><form id="account-profile-form" class="form-card"><label>Full name<input required name="name" value="${esc(a.name)}" autocomplete="name"/></label><label>Phone number<input value="${esc(a.phone)}" readonly aria-readonly="true"/><small class="delivery-help">Your phone number is your login, so it can't be changed here.</small></label><label>Email <span>(for password resets)</span><input name="email" type="email" autocomplete="email" value="${esc(a.email || '')}" placeholder="you@example.com"/></label><label>Delivery address<textarea name="address" placeholder="House number, street, area and city">${esc(a.address)}</textarea></label><label>Usual delivery day<select name="deliveryDay"><option value="">No preference</option>${days}</select></label><button class="button" type="submit">Save details</button></form>
   <details class="account-password"><summary>Change password</summary><form id="account-password-form" class="form-card"><label>Current password<input required name="currentPassword" type="password" autocomplete="current-password"/></label><label>New password<input required name="newPassword" type="password" minlength="6" autocomplete="new-password" placeholder="At least 6 characters"/></label><button class="button secondary" type="submit">Change password</button><small class="delivery-help">You'll stay logged in here and be logged out everywhere else.</small></form></details>
   <button class="owner-lock" data-account-logout>Log out</button></section>${customerNav('account')}`;
 }
@@ -716,7 +742,11 @@ function setBusy(form, busy) {
 
 document.addEventListener('click', event => {
   const mode = event.target.closest('[data-account-mode]');
-  if (mode) { accountMode = mode.dataset.accountMode; render('account'); return; }
+  if (mode) {
+    const typed = document.querySelector('#account-login-form [name="phone"]')?.value.trim();
+    if (mode.dataset.accountMode === 'forgot' && typed) resetState.phone = typed;
+    accountMode = mode.dataset.accountMode; render('account'); return;
+  }
   if (event.target.closest('[data-account-signup]')) {
     const order = orders.find(o => o.id === selectedOrderId);
     if (order) customerProfile = { ...customerProfile, name: order.name || customerProfile.name, phone: order.phone || customerProfile.phone, address: order.address || customerProfile.address };
@@ -732,25 +762,79 @@ document.addEventListener('click', event => {
   }
 });
 
+async function requestResetCode(phone) {
+  const res = await accountCall({ action: 'requestPasswordReset', phone });
+  resetState.phone = phone;
+  if (!res.ok) {
+    showToast(res.error || 'Something went wrong. Please try again.');
+    if (res.emailFailed) { accountMode = 'no-email'; render('account'); }
+    return false;
+  }
+  if (res.noEmail) { accountMode = 'no-email'; render('account'); return false; }
+  resetState = { phone, email: res.email, sentAt: Date.now() };
+  accountMode = 'reset';
+  render('account');
+  showToast('Code sent. Check your email.');
+  return true;
+}
+
+// Count down the "send again" link on the reset screen.
+setInterval(() => {
+  const link = document.querySelector('[data-reset-resend][data-wait]');
+  if (!link) return;
+  const wait = Number(link.dataset.wait) - 1;
+  if (wait <= 0) { link.disabled = false; link.removeAttribute('data-wait'); link.textContent = 'Send a new code'; }
+  else { link.dataset.wait = wait; link.textContent = `Send again in ${wait}s`; }
+}, 1000);
+
+document.addEventListener('click', async event => {
+  const resend = event.target.closest('[data-reset-resend]');
+  if (resend && !resend.disabled && !accountBusy) {
+    accountBusy = true; resend.disabled = true;
+    await requestResetCode(resetState.phone);
+    accountBusy = false;
+    return;
+  }
+  if (event.target.closest('[data-focus-email]')) {
+    const input = document.querySelector('#account-profile-form [name="email"]');
+    if (input) { input.scrollIntoView({ behavior: 'smooth', block: 'center' }); input.focus(); }
+  }
+});
+
 document.addEventListener('submit', async event => {
   const form = event.target;
   const id = form.id;
-  if (!['account-login-form', 'account-register-form', 'account-profile-form', 'account-password-form', 'account-claim-form'].includes(id)) return;
+  if (!['account-login-form', 'account-register-form', 'account-profile-form', 'account-password-form', 'account-claim-form', 'account-forgot-form', 'account-reset-form'].includes(id)) return;
   event.preventDefault(); event.stopImmediatePropagation();
   if (accountBusy) return;
   const f = form.elements;
   const phoneDigits = value => String(value || '').replace(/\D/g, '');
+  const emailOk = value => !value.trim() || /^[^\s@<>]+@[^\s@<>]+\.[a-z]{2,}$/i.test(value.trim());
+  if (id === 'account-forgot-form') {
+    if (phoneDigits(f.phone.value).length < 10) { showToast('Enter the phone number you signed up with.'); return; }
+    setBusy(form, true);
+    await requestResetCode(f.phone.value.trim());
+    setBusy(form, false);
+    return;
+  }
   let body;
-  if (id === 'account-login-form') {
+  if (id === 'account-reset-form') {
+    if (f.code.value.replace(/\D/g, '').length !== 6) { showToast('Enter the 6-digit code from your email.'); return; }
+    if (f.newPassword.value.length < 6) { showToast('Use a new password of at least 6 characters.'); return; }
+    if (f.newPassword.value !== f.confirm.value) { showToast('The passwords do not match.'); return; }
+    body = { action: 'resetPassword', phone: resetState.phone, code: f.code.value, newPassword: f.newPassword.value, claimOrders: deviceOrderIds() };
+  } else if (id === 'account-login-form') {
     if (phoneDigits(f.phone.value).length < 10) { showToast('Enter the phone number you signed up with.'); return; }
     body = { action: 'login', phone: f.phone.value.trim(), password: f.password.value, claimOrders: deviceOrderIds() };
   } else if (id === 'account-register-form') {
     if (phoneDigits(f.phone.value).length < 10) { showToast('Enter a valid phone number.'); return; }
     if (f.password.value.length < 6) { showToast('Use a password of at least 6 characters.'); return; }
     if (f.password.value !== f.confirm.value) { showToast('The passwords do not match.'); return; }
-    body = { action: 'register', name: f.name.value.trim(), phone: f.phone.value.trim(), password: f.password.value, address: f.address.value.trim(), claimOrders: deviceOrderIds() };
+    if (!emailOk(f.email.value)) { showToast('Enter a valid email address, or leave it empty.'); return; }
+    body = { action: 'register', name: f.name.value.trim(), phone: f.phone.value.trim(), email: f.email.value.trim(), password: f.password.value, address: f.address.value.trim(), claimOrders: deviceOrderIds() };
   } else if (id === 'account-profile-form') {
-    body = { action: 'updateAccount', token: accountSession?.token, name: f.name.value.trim(), address: f.address.value.trim(), deliveryDay: f.deliveryDay.value };
+    if (!emailOk(f.email.value)) { showToast('Enter a valid email address, or leave it empty.'); return; }
+    body = { action: 'updateAccount', token: accountSession?.token, name: f.name.value.trim(), email: f.email.value.trim(), address: f.address.value.trim(), deliveryDay: f.deliveryDay.value };
   } else if (id === 'account-password-form') {
     if (f.newPassword.value.length < 6) { showToast('Use a new password of at least 6 characters.'); return; }
     body = { action: 'changePassword', token: accountSession?.token, currentPassword: f.currentPassword.value, newPassword: f.newPassword.value };
@@ -762,11 +846,13 @@ document.addEventListener('submit', async event => {
   setBusy(form, false);
   if (!res.ok) {
     if (res.exists) { accountMode = 'login'; render('account'); }
+    if (res.expired && id === 'account-reset-form') { accountMode = 'forgot'; render('account'); }
     if (!res.loggedOut) showToast(res.error || 'Something went wrong. Please try again.');
     return;
   }
   applyAccount(res);
-  showToast({ 'account-login-form': `Welcome back, ${accountFirstName()}.`, 'account-register-form': 'Your account is ready.', 'account-profile-form': 'Your details are saved.', 'account-password-form': 'Password changed.', 'account-claim-form': 'Order added to your account.' }[id]);
+  if (id === 'account-reset-form') { accountMode = 'login'; resetState = { phone: '', email: '', sentAt: 0 }; }
+  showToast({ 'account-reset-form': `Password reset. Welcome back, ${accountFirstName()}.`, 'account-login-form': `Welcome back, ${accountFirstName()}.`, 'account-register-form': 'Your account is ready.', 'account-profile-form': 'Your details are saved.', 'account-password-form': 'Password changed.', 'account-claim-form': 'Order added to your account.' }[id]);
   render('account');
 }, true);
 

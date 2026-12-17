@@ -412,3 +412,11 @@ h2 { font-size: 27px; margin-bottom: 14px; }
 .sv-custom-icon { font-family:system-ui, -apple-system, "Segoe UI", sans-serif; color:#fff !important; font-size:22px !important; }
 .sv-preview .sv-bar, .sv-strip .sv-bar { background:#fff; }
 .sv-ring-track { stroke:#efe4d4; }
+
+/* ---------- Password reset ---------- */
+.forgot-link { justify-self:center; margin-top:4px; padding:6px; font-size:14px; }
+.reset-code { font:700 26px/1 "Courier New", monospace !important; letter-spacing:10px; text-align:center; }
+.reset-wa { display:block; margin:18px 0 8px; text-align:center; text-decoration:none; }
+.email-nudge { display:grid; gap:2px; width:100%; margin:6px 0 4px; padding:12px 14px; border:1px dashed var(--gold); border-radius:14px; background:#fffaf3; color:var(--ink); text-align:left; }
+.email-nudge span { color:var(--muted); font-size:13px; }
+[data-reset-resend][disabled] { color:var(--muted); cursor:default; }

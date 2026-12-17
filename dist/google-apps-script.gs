@@ -18,7 +18,7 @@ const SHEET_HEADERS = {
   Products: ['Product ID', 'Name', 'Category', 'Price (₦)', 'Sale price (₦)', 'On sale', 'Cost price (₦)', 'Stock', 'Available', 'Image URL', 'Updated at'],
   Packages: ['Package ID', 'Name', 'Price (₦)', 'Cost price (₦)', 'Label', 'Image URL', 'Contents', 'Components', 'Pay small small payments', 'Available', 'Updated at'],
   Orders: ['Order ID', 'Customer name', 'Phone', 'Address', 'Delivery day', 'Urgent', 'Items', 'Subtotal (₦)', 'Cost (₦)', 'Dispatch fee (₦)', 'Total (₦)', 'Payment status', 'Order status', 'Pay small small payments', 'Payments confirmed', 'Balance (₦)', 'Internal note', 'Substitution note', 'Packing checked', 'Picked items', 'Lines', 'Created at', 'Paid at', 'Updated at', 'Account', 'Urgent fee (₦)'],
-  Customers: ['Customer ID', 'Name', 'Phone', 'Address', 'Orders', 'Total ordered (₦)', 'First order at', 'Last order at', 'Delivery day', 'Account created at', 'Last login at', 'Password hash', 'Password salt', 'Sessions', 'Claimed orders'],
+  Customers: ['Customer ID', 'Name', 'Phone', 'Address', 'Orders', 'Total ordered (₦)', 'First order at', 'Last order at', 'Delivery day', 'Account created at', 'Last login at', 'Password hash', 'Password salt', 'Sessions', 'Claimed orders', 'Email', 'Reset code'],
   Savings: ['Plan ID', 'Customer ID', 'Customer name', 'Phone', 'Goal type', 'Package ID', 'Goal name', 'Target (₦)', 'Frequency', 'Planned amount (₦)', 'Status', 'Order ID', 'Note', 'Created at', 'Updated at'],
   Contributions: ['Contribution ID', 'Plan ID', 'Customer ID', 'Amount (₦)', 'Status', 'Reference', 'Source', 'Note', 'Submitted at', 'Reviewed at'],
   Expenses: ['Expense ID', 'Date', 'Category', 'Description', 'Amount (₦)', 'Deleted', 'Updated at'],
@@ -537,7 +537,7 @@ function signCloudinaryUpload(payload) {
  * An account only shows orders placed while logged in, or older orders the
  * customer claims with the order number (so a phone number alone reveals nothing).
  */
-const ACCOUNT_SECRET_COLUMNS = ['Password hash', 'Password salt', 'Sessions', 'Claimed orders'];
+const ACCOUNT_SECRET_COLUMNS = ['Password hash', 'Password salt', 'Sessions', 'Claimed orders', 'Reset code'];
 const SESSION_DAYS = 60;
 
 function publicCustomerRow(row) {
@@ -615,7 +615,7 @@ function accountFromToken(book, token) {
 }
 
 function accountView(row) {
-  return { name: row.Name || '', phone: row.Phone || '', address: row.Address || '', deliveryDay: row['Delivery day'] || '', createdAt: row['Account created at'] || '' };
+  return { name: row.Name || '', phone: row.Phone || '', email: row.Email || '', address: row.Address || '', deliveryDay: row['Delivery day'] || '', createdAt: row['Account created at'] || '' };
 }
 
 function accountOrders(book, row) {
@@ -649,6 +649,62 @@ function accountResponse(book, row, token) {
   return json({ ok: true, token, account: accountView(row), orders: accountOrders(book, row) });
 }
 
+/* ---------- Password reset by email ----------
+ * The customer asks for a code with their phone number; a 6-digit code goes to the
+ * email saved on that account. Only a hash of the code is stored. A code works for
+ * 15 minutes and for 5 tries; at most 3 codes an hour, one a minute.
+ */
+const RESET_MINUTES = 15;
+const SHOP_NAME = 'Treasures by Mudaso';
+
+function cleanEmail(value) {
+  const email = String(value || '').trim().toLowerCase();
+  if (!email) return '';
+  return email.length <= 120 && /^[^\s@<>]+@[^\s@<>]+\.[a-z]{2,}$/.test(email) ? email : null;
+}
+
+function maskEmail(email) {
+  const [user, domain] = String(email).split('@');
+  if (!domain) return '';
+  return `${user.slice(0, Math.min(2, user.length))}${'•'.repeat(Math.max(3, user.length - 2))}@${domain}`;
+}
+
+function resetCodeHash(phone, code) {
+  return sha256(`reset:${phone}:${code}:${accountPepper()}`);
+}
+
+function sixDigitCode() {
+  return String(parseInt(sha256(randomToken()).slice(0, 12), 16) % 1000000).padStart(6, '0');
+}
+
+function customerEmail(to, subject, text, html) {
+  try {
+    if (MailApp.getRemainingDailyQuota() < 1) return false;
+    MailApp.sendEmail({ to, subject, body: text, htmlBody: html, name: SHOP_NAME });
+    return true;
+  } catch (e) { console.error('Customer email failed: ' + e); return false; }
+}
+
+function emailShell(inner) {
+  return `<div style="font-family:Georgia,serif;color:#3b2a1a;max-width:480px;margin:0 auto;padding:24px"><p style="color:#8a6a45;font:700 12px Arial,sans-serif;letter-spacing:.12em">TREASURES BY MUDASO</p>${inner}<p style="color:#8a7560;font:13px Arial,sans-serif;margin-top:28px">If you did not ask for this, you can ignore this email. Your password stays the same.</p></div>`;
+}
+
+function sendResetCode(row, code) {
+  const first = String(row.Name || '').split(' ')[0] || 'there';
+  return customerEmail(row.Email, `${code} is your ${SHOP_NAME} reset code`,
+    `Hi ${first},\n\nYour code to reset your ${SHOP_NAME} password is ${code}.\nIt works for ${RESET_MINUTES} minutes.\n\nIf you did not ask for this, ignore this email.`,
+    emailShell(`<h1 style="font-size:24px;margin:0 0 12px">Reset your password</h1><p style="font:15px Arial,sans-serif">Hi ${clean(first)}, use this code to set a new password:</p><p style="font:700 34px/1 'Courier New',monospace;letter-spacing:8px;background:#f6efe5;border-radius:12px;padding:18px;text-align:center;margin:18px 0">${code}</p><p style="font:14px Arial,sans-serif;color:#6b5844">It works for ${RESET_MINUTES} minutes. Never share it with anyone — we will never ask you for it.</p>`));
+}
+
+function sendPasswordChangedEmail(row) {
+  if (!row.Email) return;
+  let when;
+  try { when = Utilities.formatDate(new Date(), 'Africa/Lagos', "d MMM yyyy 'at' h:mm a"); } catch (e) { when = new Date().toUTCString(); }
+  customerEmail(row.Email, `Your ${SHOP_NAME} password was changed`,
+    `Your ${SHOP_NAME} password was changed on ${when}. You were logged out on other devices.\n\nIf this was not you, message us on WhatsApp straight away.`,
+    emailShell(`<h1 style="font-size:24px;margin:0 0 12px">Password changed</h1><p style="font:15px Arial,sans-serif">Your password was changed on ${when}. You were logged out on your other devices.</p><p style="font:15px Arial,sans-serif"><b>Not you?</b> Message us on WhatsApp straight away.</p>`));
+}
+
 function validPassword(password) {
   return typeof password === 'string' && password.length >= 6 && password.length <= 100;
 }
@@ -660,6 +716,8 @@ const ACCOUNT_ACTIONS = {
     if (!name) return json({ ok: false, error: 'Enter your name.' });
     if (phone.length < 10 || phone.length > 15) return json({ ok: false, error: 'Enter a valid phone number.' });
     if (!validPassword(p.password)) return json({ ok: false, error: 'Use a password of at least 6 characters.' });
+    const email = cleanEmail(p.email);
+    if (email === null) return json({ ok: false, error: 'Enter a valid email address, or leave it empty.' });
     return withLock(() => {
       const sheet = customersSheet(book);
       const existing = findRow(sheet, phone);
@@ -669,7 +727,7 @@ const ACCOUNT_ACTIONS = {
       writeRecord(sheet, {
         'Customer ID': phone, 'Name': name, 'Phone': clean(p.phone), 'Address': clean(p.address),
         'Delivery day': ['Monday', 'Wednesday', 'Friday'].includes(p.deliveryDay) ? p.deliveryDay : '',
-        'Account created at': now, 'Password salt': salt, 'Password hash': hashPassword(p.password, salt), 'Sessions': '[]'
+        'Account created at': now, 'Email': email, 'Password salt': salt, 'Password hash': hashPassword(p.password, salt), 'Sessions': '[]'
       });
       let row = readRow(sheet, findRow(sheet, phone));
       row = claimOrders(book, sheet, row, p.claimOrders);
@@ -706,8 +764,10 @@ const ACCOUNT_ACTIONS = {
       if (!row) return json({ ok: false, error: 'Please log in again.', loggedOut: true });
       const name = clean(p.name);
       if (!name) return json({ ok: false, error: 'Enter your name.' });
+      const email = p.email === undefined ? (row.Email || '') : cleanEmail(p.email);
+      if (email === null) return json({ ok: false, error: 'Enter a valid email address, or leave it empty.' });
       const sheet = customersSheet(book);
-      writeRecord(sheet, { 'Customer ID': row['Customer ID'], 'Name': name, 'Address': clean(p.address), 'Delivery day': ['Monday', 'Wednesday', 'Friday'].includes(p.deliveryDay) ? p.deliveryDay : '' });
+      writeRecord(sheet, { 'Customer ID': row['Customer ID'], 'Name': name, 'Email': email, 'Address': clean(p.address), 'Delivery day': ['Monday', 'Wednesday', 'Friday'].includes(p.deliveryDay) ? p.deliveryDay : '' });
       return accountResponse(book, readRow(sheet, findRow(sheet, row['Customer ID'])), p.token);
     });
   },
@@ -719,7 +779,8 @@ const ACCOUNT_ACTIONS = {
       if (!validPassword(p.newPassword)) return json({ ok: false, error: 'Use a new password of at least 6 characters.' });
       const sheet = customersSheet(book);
       const salt = randomToken().slice(0, 16);
-      writeRecord(sheet, { 'Customer ID': row['Customer ID'], 'Password salt': salt, 'Password hash': hashPassword(p.newPassword, salt), 'Sessions': '[]' });
+      writeRecord(sheet, { 'Customer ID': row['Customer ID'], 'Password salt': salt, 'Password hash': hashPassword(p.newPassword, salt), 'Sessions': '[]', 'Reset code': '' });
+      sendPasswordChangedEmail(row);
       const token = startSession(sheet, readRow(sheet, findRow(sheet, row['Customer ID'])));
       return accountResponse(book, readRow(sheet, findRow(sheet, row['Customer ID'])), token);
     });
@@ -733,6 +794,58 @@ const ACCOUNT_ACTIONS = {
       const updated = claimOrders(book, sheet, row, [p.orderId]);
       if (parseClaims(updated).length === before) return json({ ok: false, error: 'No order with that number was placed with your phone number.' });
       return accountResponse(book, updated, p.token);
+    });
+  },
+  requestPasswordReset(book, p) {
+    const phone = normalisePhone(p.phone);
+    if (phone.length < 10) return json({ ok: false, error: 'Enter the phone number you signed up with.' });
+    const cache = attemptsCache();
+    if (cache.get('resetwait:' + phone)) return json({ ok: false, error: 'Please wait a minute before asking for another code.' });
+    const sent = Number(cache.get('resetsent:' + phone) || 0);
+    if (sent >= 3) return json({ ok: false, error: 'Too many codes requested. Try again in an hour, or message us on WhatsApp.' });
+    return withLock(() => {
+      const sheet = customersSheet(book);
+      const rowNumber = findRow(sheet, phone);
+      const row = rowNumber ? readRow(sheet, rowNumber) : null;
+      if (!row || !row['Password hash']) return json({ ok: false, error: 'No account uses this phone number. Check it, or create an account.', noAccount: true });
+      if (!row.Email) return json({ ok: true, noEmail: true });
+      const code = sixDigitCode();
+      writeRecord(sheet, { 'Customer ID': phone, 'Reset code': JSON.stringify({ h: resetCodeHash(phone, code), e: Date.now() + RESET_MINUTES * 60000, a: 0 }) });
+      if (!sendResetCode(row, code)) {
+        writeRecord(sheet, { 'Customer ID': phone, 'Reset code': '' });
+        return json({ ok: false, error: 'We could not send the email right now. Message us on WhatsApp instead.', emailFailed: true });
+      }
+      cache.put('resetwait:' + phone, '1', 60);
+      cache.put('resetsent:' + phone, String(sent + 1), 3600);
+      return json({ ok: true, sent: true, email: maskEmail(row.Email), minutes: RESET_MINUTES });
+    });
+  },
+  resetPassword(book, p) {
+    const phone = normalisePhone(p.phone);
+    const code = String(p.code || '').replace(/\D/g, '');
+    if (code.length !== 6) return json({ ok: false, error: 'Enter the 6-digit code from your email.' });
+    if (!validPassword(p.newPassword)) return json({ ok: false, error: 'Use a new password of at least 6 characters.' });
+    return withLock(() => {
+      const sheet = customersSheet(book);
+      const rowNumber = findRow(sheet, phone);
+      const row = rowNumber ? readRow(sheet, rowNumber) : null;
+      let saved = null;
+      try { saved = JSON.parse((row && row['Reset code']) || 'null'); } catch (e) {}
+      if (!row || !saved || !saved.h) return json({ ok: false, error: 'Request a new code to reset your password.', expired: true });
+      if (Number(saved.e) < Date.now()) { writeRecord(sheet, { 'Customer ID': phone, 'Reset code': '' }); return json({ ok: false, error: 'This code has expired. Request a new one.', expired: true }); }
+      if (saved.h !== resetCodeHash(phone, code)) {
+        saved.a = Number(saved.a || 0) + 1;
+        if (saved.a >= 5) { writeRecord(sheet, { 'Customer ID': phone, 'Reset code': '' }); return json({ ok: false, error: 'Too many wrong codes. Request a new one.', expired: true }); }
+        writeRecord(sheet, { 'Customer ID': phone, 'Reset code': JSON.stringify(saved) });
+        return json({ ok: false, error: `That code is not correct. ${5 - saved.a} ${5 - saved.a === 1 ? 'try' : 'tries'} left.` });
+      }
+      const salt = randomToken().slice(0, 16);
+      writeRecord(sheet, { 'Customer ID': phone, 'Password salt': salt, 'Password hash': hashPassword(p.newPassword, salt), 'Sessions': '[]', 'Reset code': '' });
+      attemptsCache().remove('fail:' + phone);
+      sendPasswordChangedEmail(row);
+      const fresh = claimOrders(book, sheet, readRow(sheet, rowNumber), p.claimOrders);
+      const token = startSession(sheet, fresh);
+      return accountResponse(book, readRow(sheet, rowNumber), token);
     });
   },
   logout(book, p) {
