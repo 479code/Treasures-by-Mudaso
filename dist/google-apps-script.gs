@@ -19,6 +19,8 @@ const SHEET_HEADERS = {
   Packages: ['Package ID', 'Name', 'Price (₦)', 'Cost price (₦)', 'Label', 'Image URL', 'Contents', 'Components', 'Pay small small payments', 'Available', 'Updated at'],
   Orders: ['Order ID', 'Customer name', 'Phone', 'Address', 'Delivery day', 'Urgent', 'Items', 'Subtotal (₦)', 'Cost (₦)', 'Dispatch fee (₦)', 'Total (₦)', 'Payment status', 'Order status', 'Pay small small payments', 'Payments confirmed', 'Balance (₦)', 'Internal note', 'Substitution note', 'Packing checked', 'Picked items', 'Lines', 'Created at', 'Paid at', 'Updated at', 'Account', 'Urgent fee (₦)'],
   Customers: ['Customer ID', 'Name', 'Phone', 'Address', 'Orders', 'Total ordered (₦)', 'First order at', 'Last order at', 'Delivery day', 'Account created at', 'Last login at', 'Password hash', 'Password salt', 'Sessions', 'Claimed orders'],
+  Savings: ['Plan ID', 'Customer ID', 'Customer name', 'Phone', 'Goal type', 'Package ID', 'Goal name', 'Target (₦)', 'Frequency', 'Planned amount (₦)', 'Status', 'Order ID', 'Note', 'Created at', 'Updated at'],
+  Contributions: ['Contribution ID', 'Plan ID', 'Customer ID', 'Amount (₦)', 'Status', 'Reference', 'Source', 'Note', 'Submitted at', 'Reviewed at'],
   Expenses: ['Expense ID', 'Date', 'Category', 'Description', 'Amount (₦)', 'Deleted', 'Updated at'],
   Staff: ['Staff ID', 'Name', 'Role', 'Phone', 'Active', 'Updated at'],
   Images: ['Image ID', 'Image URL', 'File ID', 'Name', 'Uploaded at', 'Upload status']
@@ -242,7 +244,7 @@ function doPost(event) {
   if (!ownerRequest(payload)) return json({ ok: false, error: 'Owner access required.' });
   if (payload.action === 'dump') {
     const rows = name => readRows(book.getSheetByName(name));
-    return json({ ok: true, products: rows('Products'), packages: rows('Packages'), orders: rows('Orders'), customers: rows('Customers').map(publicCustomerRow), staff: rows('Staff'), expenses: rows('Expenses'), settings: ownerSettings() });
+    return json({ ok: true, products: rows('Products'), packages: rows('Packages'), orders: rows('Orders'), customers: rows('Customers').map(publicCustomerRow), staff: rows('Staff'), expenses: rows('Expenses'), savings: savingsOwnerView(book), settings: ownerSettings() });
   }
   if (payload.action === 'saveSettings') {
     const update = {
@@ -250,6 +252,7 @@ function doPost(event) {
       PAYMENT_INSTRUCTIONS: String(payload.paymentInstructions || '').replace(/[<>"`]/g, '').slice(0, 1000),
       WHATSAPP: String(payload.whatsApp || '').replace(/\D/g, '')
     };
+    if (payload.savingsMin !== undefined) update.SAVINGS_MIN = String(Math.max(100, Math.floor(Number(payload.savingsMin) || 1000)));
     if (payload.urgentFee !== undefined) update.URGENT_FEE = String(Math.max(0, Number(payload.urgentFee) || 0));
     if (payload.unpaidExpiryDays !== undefined) update.UNPAID_EXPIRY_DAYS = String(Math.max(0, Math.min(60, Math.floor(Number(payload.unpaidExpiryDays) || 0))));
     if (payload.alertEmail !== undefined) {
@@ -263,6 +266,9 @@ function doPost(event) {
   if (payload.action === 'uploadImage') return json({ ok: false, error: 'Photos now upload to Cloudinary. Refresh the app.' });
   if (payload.action === 'cancelOrder') return withLock(() => json(closeOrder(book, clean(payload.orderId), 'Cancelled', clean(payload.reason) || 'Cancelled by owner')));
   if (payload.action === 'signUpload') return json(signCloudinaryUpload(payload));
+  if (payload.action === 'savingsReview') return withLock(() => json(reviewContribution(book, payload)));
+  if (payload.action === 'savingsRecord') return withLock(() => json(recordContribution(book, payload)));
+  if (payload.action === 'savingsCancel') return withLock(() => json(cancelSavingsPlan(book, payload)));
   if (payload.action !== 'upsert') return json({ ok: false, error: 'Unknown action.' });
   const sheet = ensureSheet(book, payload.sheet);
   if (!sheet || !payload.record) return json({ ok: false, error: 'Invalid sheet or record.' });
@@ -741,6 +747,244 @@ const ACCOUNT_ACTIONS = {
   }
 };
 
+/* ---------- Savings goals (contribute towards a package) ----------
+ * A customer (logged in) sets a goal: a package, or a custom amount. They add
+ * money any time; each contribution waits for the owner to confirm the
+ * transfer, like order payments. Only confirmed money counts as saved.
+ * A package goal's target is the package's current price plus delivery, so a
+ * reached goal can be turned into a fully paid order in one step. Money held
+ * in savings is not a sale until it is redeemed.
+ */
+const SAVINGS_ACTIVE = ['Active'];
+const FREQUENCY_DAYS = { Weekly: 7, Fortnightly: 14, Monthly: 30.4 };
+
+function savingsMinimum() { return Number(PROPS.getProperty('SAVINGS_MIN') || 1000); }
+
+function newId(prefix) {
+  return `${prefix}-${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+}
+
+function packageForGoal(book, packageId) {
+  return readRows(book.getSheetByName('Packages')).find(row => String(row['Package ID']) === String(packageId)) || null;
+}
+
+function goalTarget(book, plan, settings) {
+  if (plan['Goal type'] === 'package') {
+    const pack = packageForGoal(book, plan['Package ID']);
+    const price = pack ? Number(pack['Price (₦)'] || 0) : Number(plan['Target (₦)'] || 0);
+    return { target: price + settings.deliveryFee, price, delivery: settings.deliveryFee, available: Boolean(pack) && String(pack.Available).toLowerCase() !== 'false', name: pack ? pack.Name : plan['Goal name'], image: pack ? pack['Image URL'] : '' };
+  }
+  return { target: Number(plan['Target (₦)'] || 0), price: Number(plan['Target (₦)'] || 0), delivery: 0, available: true, name: plan['Goal name'] || 'My savings', image: '' };
+}
+
+function planView(book, plan, contributions, settings) {
+  const mine = contributions.filter(c => String(c['Plan ID']) === String(plan['Plan ID']));
+  const confirmed = mine.filter(c => c.Status === 'Confirmed').reduce((sum, c) => sum + Number(c['Amount (₦)'] || 0), 0);
+  const pending = mine.filter(c => c.Status === 'Pending').reduce((sum, c) => sum + Number(c['Amount (₦)'] || 0), 0);
+  const goal = goalTarget(book, plan, settings);
+  const remaining = Math.max(0, goal.target - confirmed);
+  const status = plan.Status === 'Active' && goal.target > 0 && confirmed >= goal.target ? 'Goal reached' : plan.Status;
+  // Projection: from the plan if there is one, otherwise from the saver's pace so far.
+  const planned = Number(plan['Planned amount (₦)'] || 0);
+  const every = FREQUENCY_DAYS[plan.Frequency] || 0;
+  const confirmedDates = mine.filter(c => c.Status === 'Confirmed').map(c => new Date(c['Reviewed at'] || c['Submitted at']).getTime()).filter(Boolean).sort();
+  let projectedAt = '';
+  if (remaining > 0 && planned > 0 && every) projectedAt = new Date(Date.now() + Math.ceil(remaining / planned) * every * 864e5).toISOString();
+  else if (remaining > 0 && confirmedDates.length >= 2) {
+    const days = Math.max(1, (Date.now() - confirmedDates[0]) / 864e5);
+    const perDay = confirmed / days;
+    if (perDay > 0) projectedAt = new Date(Date.now() + remaining / perDay * 864e5).toISOString();
+  }
+  return {
+    id: plan['Plan ID'], goalType: plan['Goal type'], packageId: plan['Package ID'] || '', name: goal.name, image: goal.image,
+    target: goal.target, price: goal.price, delivery: goal.delivery, packageAvailable: goal.available,
+    confirmed, pending, remaining, percent: goal.target ? Math.min(100, Math.floor(confirmed / goal.target * 1000) / 10) : 0,
+    status, frequency: plan.Frequency || 'Flexible', planned, projectedAt, orderId: plan['Order ID'] || '', note: plan.Note || '',
+    createdAt: plan['Created at'] ? new Date(plan['Created at']).toISOString() : '',
+    contributions: mine.map(c => ({ id: c['Contribution ID'], amount: Number(c['Amount (₦)'] || 0), status: c.Status, reference: c.Reference || '', source: c.Source || '', note: c.Note || '', submittedAt: c['Submitted at'] ? new Date(c['Submitted at']).toISOString() : '', reviewedAt: c['Reviewed at'] ? new Date(c['Reviewed at']).toISOString() : '' }))
+      .sort((a, b) => String(b.submittedAt).localeCompare(String(a.submittedAt)))
+  };
+}
+
+function savingsForAccount(book, account) {
+  const id = String(account['Customer ID']);
+  const settings = publicSettings();
+  const contributions = readRows(book.getSheetByName('Contributions')).filter(c => String(c['Customer ID']) === id);
+  const plans = readRows(book.getSheetByName('Savings')).filter(p => String(p['Customer ID']) === id).map(p => planView(book, p, contributions, settings));
+  plans.sort((a, b) => (['Goal reached', 'Active'].includes(b.status) - ['Goal reached', 'Active'].includes(a.status)) || String(b.createdAt).localeCompare(String(a.createdAt)));
+  return { ok: true, plans, minimum: savingsMinimum(), paymentInstructions: settings.paymentInstructions, deliveryFee: settings.deliveryFee };
+}
+
+function savingsOwnerView(book) {
+  const settings = publicSettings();
+  const contributions = readRows(book.getSheetByName('Contributions'));
+  return readRows(book.getSheetByName('Savings')).map(p => ({ ...planView(book, p, contributions, settings), customerName: p['Customer name'] || '', phone: p.Phone || '' }));
+}
+
+function ownPlan(book, account, planId) {
+  const sheet = ensureSheet(book, 'Savings');
+  const row = findRow(sheet, String(planId || ''));
+  if (!row) return null;
+  const plan = readRow(sheet, row);
+  return String(plan['Customer ID']) === String(account['Customer ID']) ? plan : null;
+}
+
+function withAccount(book, payload, fn) {
+  return withLock(() => {
+    const account = accountFromToken(book, payload.token);
+    if (!account) return json({ ok: false, error: 'Please log in again.', loggedOut: true });
+    const result = fn(account);
+    return result && result.ok === false ? json(result) : json(savingsForAccount(book, account));
+  });
+}
+
+Object.assign(ACCOUNT_ACTIONS, {
+  savingsList(book, p) {
+    const account = accountFromToken(book, p.token);
+    if (!account) return json({ ok: false, error: 'Please log in again.', loggedOut: true });
+    return json(savingsForAccount(book, account));
+  },
+  savingsCreate(book, p) {
+    return withAccount(book, p, account => {
+      const sheet = ensureSheet(book, 'Savings');
+      const active = readRows(sheet).filter(r => String(r['Customer ID']) === String(account['Customer ID']) && r.Status === 'Active');
+      if (active.length >= 3) return { ok: false, error: 'You can have up to 3 savings goals at a time.' };
+      const isPackage = Boolean(p.packageId);
+      const pack = isPackage ? packageForGoal(book, p.packageId) : null;
+      if (isPackage && !pack) return { ok: false, error: 'That package is no longer available.' };
+      if (isPackage && active.some(r => String(r['Package ID']) === String(p.packageId))) return { ok: false, error: 'You already have a goal for this package.' };
+      const target = isPackage ? Number(pack['Price (₦)'] || 0) : Math.floor(Number(p.targetAmount) || 0);
+      if (!isPackage && target < savingsMinimum()) return { ok: false, error: `Set a goal of at least ${naira(savingsMinimum())}.` };
+      const frequency = ['Weekly', 'Fortnightly', 'Monthly'].includes(p.frequency) ? p.frequency : 'Flexible';
+      const now = new Date().toISOString();
+      writeRecord(sheet, {
+        'Plan ID': newId('SAV'), 'Customer ID': account['Customer ID'], 'Customer name': account.Name, 'Phone': account.Phone,
+        'Goal type': isPackage ? 'package' : 'custom', 'Package ID': isPackage ? pack['Package ID'] : '',
+        'Goal name': isPackage ? pack.Name : (clean(p.goalName) || 'My savings').slice(0, 60), 'Target (₦)': target,
+        'Frequency': frequency, 'Planned amount (₦)': frequency === 'Flexible' ? 0 : Math.max(0, Math.floor(Number(p.plannedAmount) || 0)),
+        'Status': 'Active', 'Created at': now, 'Updated at': now
+      });
+      return { ok: true };
+    });
+  },
+  savingsContribute(book, p) {
+    return withAccount(book, p, account => {
+      const plan = ownPlan(book, account, p.planId);
+      if (!plan) return { ok: false, error: 'Savings goal not found.' };
+      if (plan.Status !== 'Active') return { ok: false, error: 'This goal is closed. Start a new goal to keep saving.' };
+      const amount = Math.floor(Number(p.amount) || 0);
+      if (amount < savingsMinimum()) return { ok: false, error: `The smallest contribution is ${naira(savingsMinimum())}.` };
+      if (amount > 50000000) return { ok: false, error: 'That amount is too large for one contribution.' };
+      const pendingCount = readRows(book.getSheetByName('Contributions')).filter(c => String(c['Plan ID']) === String(plan['Plan ID']) && c.Status === 'Pending').length;
+      if (pendingCount >= 5) return { ok: false, error: 'You have 5 contributions waiting for confirmation. Please wait for them to be confirmed.' };
+      const id = newId('CON');
+      writeRecord(ensureSheet(book, 'Contributions'), {
+        'Contribution ID': id, 'Plan ID': plan['Plan ID'], 'Customer ID': account['Customer ID'], 'Amount (₦)': amount, 'Status': 'Pending',
+        'Reference': clean(p.reference).slice(0, 80), 'Source': 'Customer transfer', 'Submitted at': new Date().toISOString()
+      });
+      sendOwnerAlert(`Savings payment to check: ${naira(amount)} from ${account.Name}`, [
+        `${account.Name} (${account.Phone}) says they sent ${naira(amount)} towards "${plan['Goal name']}".`,
+        p.reference ? `Transfer reference: ${clean(p.reference)}` : 'No transfer reference given.',
+        'Check your bank, then confirm it in the owner app (More › Savings).'
+      ]);
+      return { ok: true };
+    });
+  },
+  savingsChangeGoal(book, p) {
+    return withAccount(book, p, account => {
+      const plan = ownPlan(book, account, p.planId);
+      if (!plan || plan.Status !== 'Active') return { ok: false, error: 'Savings goal not found.' };
+      const pack = packageForGoal(book, p.packageId);
+      if (!pack) return { ok: false, error: 'That package is no longer available.' };
+      writeRecord(ensureSheet(book, 'Savings'), { 'Plan ID': plan['Plan ID'], 'Goal type': 'package', 'Package ID': pack['Package ID'], 'Goal name': pack.Name, 'Target (₦)': Number(pack['Price (₦)'] || 0), 'Updated at': new Date().toISOString() });
+      return { ok: true };
+    });
+  },
+  savingsUpdatePlan(book, p) {
+    return withAccount(book, p, account => {
+      const plan = ownPlan(book, account, p.planId);
+      if (!plan || plan.Status !== 'Active') return { ok: false, error: 'Savings goal not found.' };
+      const frequency = ['Weekly', 'Fortnightly', 'Monthly'].includes(p.frequency) ? p.frequency : 'Flexible';
+      writeRecord(ensureSheet(book, 'Savings'), { 'Plan ID': plan['Plan ID'], 'Frequency': frequency, 'Planned amount (₦)': frequency === 'Flexible' ? 0 : Math.max(0, Math.floor(Number(p.plannedAmount) || 0)), 'Updated at': new Date().toISOString() });
+      return { ok: true };
+    });
+  },
+  savingsRedeem(book, p) {
+    return withAccount(book, p, account => {
+      const plan = ownPlan(book, account, p.planId);
+      if (!plan || plan.Status !== 'Active') return { ok: false, error: 'Savings goal not found.' };
+      if (plan['Goal type'] !== 'package') return { ok: false, error: 'Choose a package for this goal first.' };
+      const settings = publicSettings();
+      const contributions = readRows(book.getSheetByName('Contributions'));
+      const view = planView(book, plan, contributions, settings);
+      if (view.confirmed < view.target) return { ok: false, error: `You need ${naira(view.target - view.confirmed)} more of confirmed savings.` };
+      if (!view.packageAvailable) return { ok: false, error: 'This package is currently unavailable. Contact us or choose another package.' };
+      const priced = priceLines(book, [{ kind: 'package', id: plan['Package ID'], quantity: 1, installments: 0 }]);
+      if (priced.error) return { ok: false, error: priced.error };
+      const orders = ensureSheet(book, 'Orders');
+      const id = newId('TBM');
+      const now = new Date().toISOString();
+      const total = priced.subtotal + settings.deliveryFee;
+      const order = {
+        'Order ID': id, 'Customer name': account.Name, 'Phone': account.Phone, 'Address': clean(p.address) || account.Address || '',
+        'Items': priced.lines.map(line => `${line.qty} × ${line.name}`).join(', '),
+        'Delivery day': ['Monday', 'Wednesday', 'Friday'].includes(p.deliveryDay) ? p.deliveryDay : (account['Delivery day'] || 'Wednesday'),
+        'Urgent': false, 'Urgent fee (₦)': 0, 'Subtotal (₦)': priced.subtotal, 'Cost (₦)': priced.cost, 'Dispatch fee (₦)': settings.deliveryFee,
+        'Total (₦)': total, 'Balance (₦)': 0, 'Payment status': 'Paid from savings', 'Order status': 'Payment confirmed',
+        'Pay small small payments': 0, 'Payments confirmed': 1, 'Internal note': `Paid from savings goal ${plan['Plan ID']}`, 'Substitution note': '',
+        'Packing checked': false, 'Picked items': '[]', 'Lines': JSON.stringify(priced.lines), 'Created at': now, 'Paid at': now, 'Updated at': now,
+        'Account': String(account['Customer ID'])
+      };
+      if (!order.Address) return { ok: false, error: 'Add your delivery address first.' };
+      writeRecord(orders, order);
+      decrementStock(ensureSheet(book, 'Products'), priced.need);
+      const savings = ensureSheet(book, 'Savings');
+      writeRecord(savings, { 'Plan ID': plan['Plan ID'], 'Status': 'Redeemed', 'Order ID': id, 'Updated at': now });
+      const leftover = view.confirmed - total;
+      if (leftover > 0) {
+        const carryId = newId('SAV');
+        writeRecord(savings, { 'Plan ID': carryId, 'Customer ID': account['Customer ID'], 'Customer name': account.Name, 'Phone': account.Phone, 'Goal type': 'custom', 'Goal name': 'Savings carried over', 'Target (₦)': 0, 'Frequency': 'Flexible', 'Planned amount (₦)': 0, 'Status': 'Active', 'Note': `Left over from ${plan['Plan ID']}`, 'Created at': now, 'Updated at': now });
+        writeRecord(ensureSheet(book, 'Contributions'), { 'Contribution ID': newId('CON'), 'Plan ID': carryId, 'Customer ID': account['Customer ID'], 'Amount (₦)': leftover, 'Status': 'Confirmed', 'Source': 'Carried over', 'Note': `From goal ${plan['Plan ID']}`, 'Submitted at': now, 'Reviewed at': now });
+      }
+      sendOwnerAlert(`Savings redeemed: ${id} · ${naira(total)}`, [`${account.Name} (${account.Phone}) used their savings for ${order.Items}.`, `Order ${id} is paid and ready to pick for ${order['Delivery day']}.`]);
+      return { ok: true };
+    });
+  }
+});
+
+function reviewContribution(book, p) {
+  const sheet = ensureSheet(book, 'Contributions');
+  const row = findRow(sheet, String(p.contributionId || ''));
+  if (!row) return { ok: false, error: 'Contribution not found.' };
+  const c = readRow(sheet, row);
+  if (c.Status !== 'Pending') return { ok: false, error: `This contribution is already ${String(c.Status).toLowerCase()}.` };
+  const confirm = p.decision === 'confirm';
+  writeRecord(sheet, { 'Contribution ID': c['Contribution ID'], 'Status': confirm ? 'Confirmed' : 'Rejected', 'Note': clean(p.note) || (confirm ? '' : 'Payment not found'), 'Reviewed at': new Date().toISOString() });
+  return { ok: true, savings: savingsOwnerView(book) };
+}
+
+function recordContribution(book, p) {
+  const planRow = findRow(ensureSheet(book, 'Savings'), String(p.planId || ''));
+  if (!planRow) return { ok: false, error: 'Savings goal not found.' };
+  const plan = readRow(ensureSheet(book, 'Savings'), planRow);
+  if (plan.Status !== 'Active') return { ok: false, error: 'This goal is closed.' };
+  const amount = Math.floor(Number(p.amount) || 0);
+  if (amount <= 0) return { ok: false, error: 'Enter the amount received.' };
+  const now = new Date().toISOString();
+  writeRecord(ensureSheet(book, 'Contributions'), { 'Contribution ID': newId('CON'), 'Plan ID': plan['Plan ID'], 'Customer ID': plan['Customer ID'], 'Amount (₦)': amount, 'Status': 'Confirmed', 'Reference': clean(p.reference).slice(0, 80), 'Source': 'Recorded by owner', 'Note': clean(p.note), 'Submitted at': now, 'Reviewed at': now });
+  return { ok: true, savings: savingsOwnerView(book) };
+}
+
+function cancelSavingsPlan(book, p) {
+  const sheet = ensureSheet(book, 'Savings');
+  const row = findRow(sheet, String(p.planId || ''));
+  if (!row) return { ok: false, error: 'Savings goal not found.' };
+  const plan = readRow(sheet, row);
+  if (plan.Status !== 'Active') return { ok: false, error: 'This goal is already closed.' };
+  writeRecord(sheet, { 'Plan ID': plan['Plan ID'], 'Status': 'Cancelled', 'Note': clean(p.note) || 'Cancelled by owner — refund due', 'Updated at': new Date().toISOString() });
+  return { ok: true, savings: savingsOwnerView(book) };
+}
+
 // Sheet menu: give a customer a temporary password (e.g. sent on WhatsApp).
 function resetCustomerPassword() {
   const ui = SpreadsheetApp.getUi();
@@ -769,7 +1013,7 @@ function publicSettings() {
 }
 
 function ownerSettings() {
-  return { ...publicSettings(), unpaidExpiryDays: expiryDays(), alertEmail: PROPS.getProperty('ALERT_EMAIL') || '', photoSigning: Boolean(PROPS.getProperty('CLOUDINARY_API_KEY') && PROPS.getProperty('CLOUDINARY_API_SECRET')) };
+  return { ...publicSettings(), savingsMin: savingsMinimum(), unpaidExpiryDays: expiryDays(), alertEmail: PROPS.getProperty('ALERT_EMAIL') || '', photoSigning: Boolean(PROPS.getProperty('CLOUDINARY_API_KEY') && PROPS.getProperty('CLOUDINARY_API_SECRET')) };
 }
 
 function ownerKey() {

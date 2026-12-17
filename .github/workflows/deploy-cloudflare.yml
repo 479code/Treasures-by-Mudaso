@@ -11,6 +11,7 @@ on:
       - config.js
       - app.js
       - business.js
+      - savings.js
       - styles.css
       - sw.js
       - manifest.webmanifest
@@ -43,9 +44,10 @@ jobs:
         if: steps.gate.outputs.ready == 'true'
         run: |
           mkdir -p release
-          cp index.html owner.html config.js app.js business.js styles.css sw.js manifest.webmanifest release/
+          cp index.html owner.html config.js app.js business.js savings.js styles.css sw.js manifest.webmanifest release/
           cp -R assets release/assets
           grep -q "business.js" release/index.html || { echo "::error::index.html does not load business.js"; exit 1; }
+          grep -q "savings.js" release/index.html || { echo "::error::index.html does not load savings.js"; exit 1; }
 
       - name: Deploy to Cloudflare Pages
         if: steps.gate.outputs.ready == 'true'
